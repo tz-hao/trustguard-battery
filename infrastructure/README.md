@@ -1,6 +1,6 @@
 # 本地 Fabric 环境
 
-业务网络现已独立实现，当前使用 `batterybusiness` / `battery` 1.3、四个业务 MSP。
+业务网络包含四个业务 MSP，链码版本以目标通道的实际定义为准。
 恢复、启动与验证见 [后端说明](../docs/backend.md)。以下保留可选双组织官方 `test-network` 示例环境的说明，不应把 basic 示例当作业务链码。
 
 Fabric CLI 与配置由 `./infrastructure/scripts/setup.sh` 自动安装至 `.tools/fabric`（或通过环境变量 `FABRIC_SAMPLES` 指向外部 `fabric-samples` 目录）。
