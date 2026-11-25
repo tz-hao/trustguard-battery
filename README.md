@@ -1,11 +1,11 @@
 # 智权链·锂安溯
 
 动力电池可信溯源与主动安全防护平台。已实现 Go 业务链码、NestJS mTLS API、FastAPI 风控、
-加密报告与独立密钥服务、可重建索引、策略预演、审计摘要锚定及 Next.js 11 页面安全工作台（`apps/web`，21 个服务端 mTLS BFF 路由）。
+加密报告与独立密钥服务、可重建索引、策略预演、审计摘要锚定及 Next.js 企业工作台（`apps/web`）。
 数据均为显式模拟；已依据标准正文和第 1 号修改单核验 24 位新产品字段与日期规则，正式厂商登记关闭。
 
 ```text
-apps/web          Next.js / React 11 页面前端与服务端 mTLS BFF（127.0.0.1:3100）
+apps/web          Next.js / React 企业工作台与服务端 mTLS BFF 路由
 services/api      NestJS / Fabric Gateway / 文件、索引、审计、总览与验收/消融脚本
 services/risk     FastAPI / Isolation Forest / NetworkX / 规则与签名数据适配器
 chaincode         Go 业务规则、Fabric 入口及离线 vendor
