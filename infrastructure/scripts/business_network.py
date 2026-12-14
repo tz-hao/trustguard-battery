@@ -321,6 +321,7 @@ def deploy(version="1.0",sequence=1):
         evidence["organizations"][ORGANIZATIONS[slug]] = committed
     evidence_text = json.dumps(evidence, indent=2) + "\n"
     (RUNTIME / f"deployment-{version}.json").write_text(evidence_text)
+    (ROOT / "docs/reports").mkdir(parents=True, exist_ok=True)
     (ROOT / f"docs/reports/business-chaincode-deployment-{version}.json").write_text(evidence_text)
     print("Business chaincode definition verified on all four local peers")
 

@@ -2,7 +2,7 @@
 
 ## 依据
 
-- 用户提供的 [PDF 存档](sources/GBT_34014-2017_with_amendment_1.pdf)，11 页（含两张空白页）。SHA-256：`dfc7df9019e3aef3d4d2c86b1443df1ab4592d1e2b3e81c20202c3c406d9426b`。
+- 用户提供的 PDF 存档（本机文件 `sources/GBT_34014-2017_with_amendment_1.pdf`），11 页（含两张空白页）。SHA-256：`dfc7df9019e3aef3d4d2c86b1443df1ab4592d1e2b3e81c20202c3c406d9426b`。
 - PDF 第 6—8 页（印刷页 2—4）：字段位置、材料、年份、月份和日代码表。
 - PDF 第 10 页（印刷页 6）：附录 A.1 的 24 位新产品例码及 A.2 的梯级利用例码。
 - PDF 第 11 页（印刷页 7）：第 1 号修改单，批准日期 2026-01-28，实施日期 2026-08-01。
@@ -56,5 +56,10 @@
 本地接口与四 Peer 登记验证命令：
 
 ```bash
-.venv/bin/python infrastructure/scripts/business_services.py verify --check codes
+TRUSTGUARD_CODE_SAMPLE_REPORT="business-demo-<本地运行编号>.json" .venv/bin/python infrastructure/scripts/business_services.py verify --check codes
 ```
+
+
+### 编码验证的本地输入
+
+仅在隔离的本地测试网络执行。先用 `verify --check demo` 生成模拟业务数据，选择同一通道、同一链码在 `docs/reports/` 下生成的成功报告。将命令中的文件名替换为该报告的完整文件名，不带目录。标准原文需自行放在 `docs/sources/GBT_34014-2017_with_amendment_1.pdf`。编码验证会登记模拟电池并写入本地报告，缺少输入时应先补全输入。只读检查可运行 `.venv/bin/python infrastructure/scripts/business_network.py status`。

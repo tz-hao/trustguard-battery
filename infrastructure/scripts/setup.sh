@@ -91,7 +91,7 @@ if [ -z "$PY_BIN" ]; then
 fi
 echo "$("$PY_BIN" --version) ($PY_BIN)"
 
-mkdir -p "$ROOT/.tools/downloads" "$ROOT/.tools/bin" "$ROOT/.tools/gopath" "$ROOT/.tools/go-build"
+mkdir -p "$ROOT/docs/reports" "$ROOT/.tools/downloads" "$ROOT/.tools/bin" "$ROOT/.tools/gopath" "$ROOT/.tools/go-build"
 
 echo "== 2. Installing Go ${GO_VERSION} into .tools/go${GO_VERSION} (if missing) =="
 if [ ! -x "$ROOT/.tools/go${GO_VERSION}/bin/go" ]; then

@@ -70,3 +70,11 @@ npm run check:env
 
 后端接口见 [后端说明](docs/backend.md)。编码规则与适用范围见 [标准核验记录](docs/standards-gbt34014.md)，本地网络管理说明见 [infrastructure/README.md](infrastructure/README.md)。
 `.gitignore` 排除 `.tools/`、`.venv/`、`node_modules/` 及 `infrastructure/runtime/` 下的本地密钥与测试身份；仅运行本地测试网络，无远程部署或公链操作。
+
+## 提交前检查
+
+在仓库根目录执行一次 `git config --local core.hooksPath .githooks` 启用项目钩子。请使用公开的 Git 别名和 GitHub 提供的 noreply 邮箱。每次提交时检查作者、提交者、暂存内容和提交说明。
+
+- `python3 -B scripts/check_privacy.py --staged` 检查本次将提交的文件和身份。
+- `python3 -B scripts/check_privacy.py` 检查当前索引中的项目文件。已收录的第三方 Go 依赖保留上游署名，新增或变更文件仍需经过暂存检查。
+- 验证输出只保存在本机的 `docs/reports/`。请勿提交部署配置、运行日志、比赛材料、测试截图或含个人信息的文件。图片仍需人工核对可见内容。

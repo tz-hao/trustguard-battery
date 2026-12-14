@@ -126,6 +126,7 @@ def main():
         "static": True,
         "note": "Community source repository is archived. This pinned development build is not a production support claim.",
     }
+    (ROOT / "docs/reports").mkdir(parents=True, exist_ok=True)
     (ROOT / "docs/reports/minio-local-build.json").write_text(json.dumps(report, indent=2) + "\n")
     print("Imported pinned MinIO static binary into project-owned local image")
 

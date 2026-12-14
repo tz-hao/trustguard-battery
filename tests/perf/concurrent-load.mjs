@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
@@ -129,6 +129,7 @@ async function main() {
     concurrencyLevels: CONCURRENCY_LEVELS, rateLimitBurstProof: burst, targets: results,
   };
   const outFile = path.resolve(import.meta.dirname, '../../docs/reports/concurrency-benchmark.json');
+  await mkdir(path.dirname(outFile), {recursive: true});
   await writeFile(outFile, JSON.stringify(report, null, 2) + '\n');
   console.log('Updated docs/reports/concurrency-benchmark.json');
 }

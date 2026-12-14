@@ -70,7 +70,7 @@ API 必须使用映射的客户端证书；直接浏览器访问会被拒绝。O
 .venv/bin/python infrastructure/scripts/business_services.py verify --check index
 .venv/bin/python infrastructure/scripts/business_services.py verify --check audit
 .venv/bin/python infrastructure/scripts/business_services.py verify --check idempotency
-.venv/bin/python infrastructure/scripts/business_services.py verify --check codes
+TRUSTGUARD_CODE_SAMPLE_REPORT="business-demo-<本地运行编号>.json" .venv/bin/python infrastructure/scripts/business_services.py verify --check codes
 ```
 
 `demo` 创建未装配、使用中、已报废三个样例，执行 A1—A8 安全用例；成功写入均检查 VALID、
@@ -162,3 +162,8 @@ Python 使用 `services/risk/requirements.lock`。Go 已提供 vendor 以供本�
 新增 `GET /api/v1/ai/status`、`POST /api/v1/ai/analyses`、`GET /api/v1/ai/analyses/{requestId}`。
 支持证据驱动的风险解释与当前单资产/组件问答；保持人工复核，不能触发放行或链上写入。
 默认关闭，缺少密钥时明确不可用，无 Mock 回退。配置、请求示例、权限和验证边界见 [DeepSeek 接入说明](deepseek-api.md)。
+
+
+### 编码验证的本地输入
+
+仅在隔离的本地测试网络执行。先用 `verify --check demo` 生成模拟业务数据，选择同一通道、同一链码在 `docs/reports/` 下生成的成功报告。将命令中的文件名替换为该报告的完整文件名，不带目录。标准原文需自行放在 `docs/sources/GBT_34014-2017_with_amendment_1.pdf`。编码验证会登记模拟电池并写入本地报告，缺少输入时应先补全输入。只读检查可运行 `.venv/bin/python infrastructure/scripts/business_network.py status`。

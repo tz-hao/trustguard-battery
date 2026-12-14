@@ -22,10 +22,10 @@ async function command(resource,data,errorCode){
 }
 try{
   const reportName=process.env.TRUSTGUARD_CODE_SAMPLE_REPORT;
-  assert(reportName && /^business-demo-[a-zA-Z0-9_-]+\\.json$/.test(reportName),
+  assert(reportName && /^business-demo-[a-zA-Z0-9_-]+\.json$/.test(reportName),
     'Set TRUSTGUARD_CODE_SAMPLE_REPORT to a local business-demo-*.json filename');
   const original=JSON.parse(await readFile(path.join(root,'docs/reports',reportName),'utf8'));
-  assert(original.result==='PASS' && original.network==='local' && original.channel===config.channel &&
+  assert(original.result==='PASS' && original.simulation===true && original.network==='local' && original.channel===config.channel &&
     original.chaincode===config.chaincode && Array.isArray(original.samples) && original.samples.length>0 &&
     original.samples.every(sample=>sample && typeof sample.id==='string' && sample.id &&
       typeof sample.code==='string' && /^[A-Za-z0-9]+$/.test(sample.code)), 'Invalid local verification samples');

@@ -91,6 +91,7 @@ def main():
     node = resolve_node()
     python_bin = resolve_python()
     if args.action == "verify":
+        (ROOT / "docs/reports").mkdir(parents=True, exist_ok=True)
         script = "demo-business.mjs" if args.check == "demo" else f"verify-{args.check}.mjs"
         subprocess.run([node, str(ROOT / "services/api/scripts" / script)], env=env, cwd=ROOT, check=True)
         return

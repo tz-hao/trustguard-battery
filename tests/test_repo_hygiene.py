@@ -1,114 +1,48 @@
-"""Guard tests that block accidental commits of personal paths, real server IPs, or private keys."""
-
+"""Regression tests use synthetic markers only, never local configuration values."""
 from __future__ import annotations
 
-import ipaddress
-import re
-import subprocess
+import importlib.util
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+import pytest
 
-SKIP_EXTENSIONS = {
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".gif",
-    ".webp",
-    ".ico",
-    ".pdf",
-    ".tar",
-    ".gz",
-    ".zip",
-    ".woff",
-    ".woff2",
-    ".pyc",
-}
-
-SKIP_PREFIXES = (
-    "chaincode/vendor/",
-    "node_modules/",
-    ".tools/",
-    ".venv/",
-    "infrastructure/runtime/",
-)
-
-# Matches concrete /home/<user>/, C:\Users\<user>\, or //wsl.localhost/<distro>
-# while ignoring angle-bracket placeholders like <repo-root> or <wsl-distro>.
-PERSONAL_PATH_PATTERNS = [
-    (
-        re.compile(r"(?<![A-Za-z0-9_])/home/[a-zA-Z0-9._-]+/"),
-        "hardcoded Linux home directory (replace with `<repo-root>`, `$HOME`, or a relative path)",
-    ),
-    (
-        re.compile(r"[A-Za-z]:\\Users\\[a-zA-Z0-9._-]+\\"),
-        "hardcoded Windows user directory (replace with `%USERPROFILE%` or a placeholder)",
-    ),
-    (
-        re.compile(r"(?:\\\\|//)wsl\.localhost[/\\](?!<)[a-zA-Z0-9._-]+"),
-        "hardcoded WSL distribution name (replace with `<wsl-distro>` or a CLI flag)",
-    ),
-]
-
-PUBLIC_URL_IP_RE = re.compile(r"https?://(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:/|[\"'\s)`]|$)")
-PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")
+spec = importlib.util.spec_from_file_location("check_privacy", Path(__file__).resolve().parents[1] / "scripts/check_privacy.py")
+assert spec and spec.loader
+privacy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(privacy)
 
 
-def _tracked_text_files() -> list[Path]:
-    result = subprocess.run(
-        ["git", "ls-files", "-z"],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-    )
-    files: list[Path] = []
-    for raw in result.stdout.split(b"\0"):
-        if not raw:
-            continue
-        rel = raw.decode("utf-8", errors="replace")
-        if rel.startswith(SKIP_PREFIXES):
-            continue
-        if rel == "tests/test_repo_hygiene.py":
-            continue
-        path = ROOT / rel
-        if not path.is_file() or path.suffix.lower() in SKIP_EXTENSIONS:
-            continue
-        # Skip multi-megabyte generated HTML snapshots (e.g. embedded image bundles)
-        if path.stat().st_size > 2 * 1024 * 1024:
-            continue
-        files.append(path)
-    return files
+def test_public_index() -> None:
+    assert not privacy.index_issues(staged=False)
 
 
-def _is_disallowed_public_ip(host: str) -> bool:
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return not (addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_reserved)
+@pytest.mark.parametrize("name", [
+    "docs/reports/output.json", "docs/design/round1/index.html", "docs/sources/source.pdf",
+    "artifacts/image.png", "server.log", "server.env", "server.env.prod", "docs/demo-slides.md", ".env.local", "backup.bundle", "id_ed25519",
+    "infrastructure/runtime/account.json", "presentation.pptx", "apps/web/src/app/manage/lab-history.json",
+])
+def test_block_generated_and_private_files(name: str) -> None:
+    assert "excluded file" in privacy.file_issues(name, b"{}")
 
 
-def test_no_personal_paths_or_public_server_ips_in_tracked_files() -> None:
-    violations: list[str] = []
-    for path in _tracked_text_files():
-        rel = path.relative_to(ROOT).as_posix()
-        try:
-            content = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
-        for lineno, line in enumerate(content.splitlines(), start=1):
-            for pattern, guidance in PERSONAL_PATH_PATTERNS:
-                if pattern.search(line):
-                    violations.append(f"{rel}:{lineno}: {guidance}")
-            for match in PUBLIC_URL_IP_RE.finditer(line):
-                ip = match.group(1)
-                if _is_disallowed_public_ip(ip):
-                    violations.append(
-                        f"{rel}:{lineno}: hardcoded public IP `{ip}` (replace with `<deployment-host>` or an environment variable)"
-                    )
-            if PRIVATE_KEY_HEADER_RE.search(line):
-                violations.append(
-                    f"{rel}:{lineno}: private key material detected (keep keys in ignored runtime directories only)"
-                )
+def test_privacy_markers() -> None:
+    for marker in ["/home/" + "fixture/file", "C:" + r"\Users" + r"\fixture\file",
+                   r"\\wsl$" + r"\fixture\dir", "dev" + "@" + "mail.tld",
+                   "203.1" + ".2.3", "-----BEGIN " + "PRIVATE KEY-----",
+                   "ghp_" + "A" * 29, "password" + '="synthetic-value"']:
+        assert privacy.text_issues(marker)
+    assert privacy.file_issues("long.html", b" " * 2100000 + b"ghp_" + b"B" * 32)
+    assert not privacy.file_issues(".env.example", b"API_KEY=\n")
+    assert not privacy.text_issues("http://127.0.0.1:3100 user@example.org")
 
-    assert not violations, "Repository hygiene check failed:\n" + "\n".join(violations[:25])
+
+def test_author_and_staged_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert privacy.identity_ok("alias <42+alias@users.noreply.github.com> 123 +0000")
+    assert not privacy.identity_ok("test <user@example.org> 123 +0000")
+    value = b"dev" + b"@" + b"mail.tld"
+    def fake_git(*args: str, data: bytes | None = None) -> bytes:
+        return {"ls-files": b"100644 ab 0\tREADME.md\0", "diff": b"README.md\0",
+                "cat-file": b"ab blob %d\n" % len(value) + value + b"\n"}[args[0]]
+    monkeypatch.setattr(privacy, "git", fake_git)
+    result = privacy.index_issues(staged=True)
+    assert len(result) == 1 and "email" in result[0] and value.decode() not in result[0]

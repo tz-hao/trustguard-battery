@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, createPrivateKey, randomUUID, X509Certificate } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +29,7 @@ const assetId = `trustguard-${randomUUID()}`;
 const reportPath = path.join(root, 'docs/reports/phase4-transactions.json');
 const report = { network: 'local Fabric test-network', channel, chaincode, assetId, transactions: [], identities: [] };
 const connections = [];
+await mkdir(path.dirname(reportPath), {recursive: true});
 const save = () => writeFile(reportPath, JSON.stringify(report, (_, value) => typeof value === 'bigint' ? value.toString() : value, 2) + '\n');
 
 async function onlyFile(directory) {
