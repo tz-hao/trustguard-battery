@@ -1,0 +1,8 @@
+{
+  "id": "a8-manufacturer-role-simulation-v1",
+  "scenario": "A8",
+  "simulation": true,
+  "purpose": "仅用于本地 Peer Evaluate 核验制造岗的报废确认权限",
+  "assetId": "demo-d3eeb754-normal-pack",
+  "at": "2026-12-10T12:30:00Z"
+}

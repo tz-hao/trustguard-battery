@@ -1,11 +1,12 @@
 import { readFile } from 'node:fs/promises';
+import { a4Handoff } from './lab-a4-fixture.js';
 import { createPrivateKey, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as grpc from '@grpc/grpc-js';
 import { connect, hash, signers, type Gateway, type Network } from '@hyperledger/fabric-gateway';
 import { common, peer, msp } from '@hyperledger/fabric-protos';
 import type { Asset, ClientIdentity, Command, LedgerResult } from './types.js';
-import type { FabricConfiguration } from './config.js';
+import { canonicalJson, sha256, type FabricConfiguration } from './config.js';
 
 interface Connection { gateway: Gateway; network: Network; client: grpc.Client }
 export class InvalidLedgerTransaction extends Error {
@@ -46,6 +47,103 @@ export class FabricService {
       arguments: [JSON.stringify(command)], endorsingOrganizations: [...new Set(this.config.identities.map(i => i.mspId))],
     });
   }
+  // A negative business check may evaluate only these two operations. It never
+  // obtains an endorsed transaction, and cannot submit anything to an orderer.
+  async evaluateBusinessGate(identity:ClientIdentity,command:Command & {action:'RequestRelease'|'CreateTransfer'},expected:string) {
+    const {network}=await this.connection(identity);
+    const p=network.getContract(this.config.chaincode).newProposal('Execute',{
+      arguments:[JSON.stringify(command)],endorsingOrganizations:[identity.mspId]
+    });
+    try{await p.evaluate();}
+    catch(e){
+      const error=e as {message?:string;details?:{message?:string;mspId?:string}[]};
+      const messages=[error.message,...(error.details??[]).map(d=>d.message)];
+      // A connection error, HTTP permission denial or generic FORBIDDEN never qualifies.
+      const denied=messages.some(m=>typeof m==='string' && m.includes(expected) && /chaincode|endorser/i.test(m)) ||
+        (error.details??[]).some(d=>d.mspId===identity.mspId && d.message?.includes(expected));
+      if(!denied)throw new Error('LAB_PEER_DECISION_UNCONFIRMED');
+      return {proposalId:p.getTransactionId(),targetMSP:identity.mspId,decision:expected};
+    }
+    throw new Error('LAB_EXPECTED_REJECTION_MISSING');
+  }
+  // The caller selects neither the identity's permissions nor the business input.
+  // A1 uses empty input. Only the pinned, local simulation document is accepted for A8.
+  async evaluateLabPermission(identity:ClientIdentity,scenario:'a1'|'a8',requestId:string) {
+    const inspection=scenario==='a1';
+    const expectedOrg=inspection?'PackOrgMSP':'CellOrgMSP';
+    if(process.env.TRUSTGUARD_LOCAL_LAB_PEER_CHECKS!=='1' || this.config.channel!=='batterybusiness' ||
+       this.config.chaincode!=='battery' || !/^(localhost|127\.0\.0\.1):\d+$/.test(identity.gatewayEndpoint) ||
+       identity.name!==(inspection?'pack-manufacturer':'cell-manufacturer') || identity.mspId!==expectedOrg ||
+       identity.role!=='manufacturer' || !requestId.startsWith('lab-'+scenario+'-')) throw new Error('LAB_NOT_ENABLED');
+    const {network}=await this.connection(identity);
+    const action=inspection?'SubmitInspection':'RecordScrapConfirmation';
+    let testEvent: { id:string; scenario:string; simulation:boolean; assetId:string; at:string; purpose:string } | undefined;
+    let evidenceHash: string | undefined;
+    if (!inspection) {
+      const file = new URL('../../../datasets/a8-manufacturer-role-event.json', import.meta.url);
+      const event = JSON.parse(await readFile(file, 'utf8'));
+      const digest = sha256(canonicalJson(event));
+      if (event?.simulation !== true || event.scenario !== 'A8' ||
+          event.assetId !== 'demo-d3eeb754-normal-pack' ||
+          digest !== '4fff1ac4ed909c365c93e82fc728c5a89fadc05aba0f12b230df1c49fe7da4a9') {
+        throw new Error('LAB_SIMULATION_EVIDENCE_MISMATCH');
+      }
+      testEvent = event;
+      evidenceHash = digest;
+    }
+    const data = testEvent ? {assetId:testEvent.assetId, at:testEvent.at, evidenceHash} : {};
+    const proposal=network.getContract(this.config.chaincode).newProposal('Execute',{
+      arguments:[JSON.stringify({requestId,action,data})],endorsingOrganizations:[expectedOrg]
+    });
+    try{
+      await proposal.evaluate();
+    }catch(err){
+      const error=err as {code?:number;message?:string;details?:{message?:string;mspId?:string}[]};
+      const details=error.details??[];
+      const messages=details.filter(d=>d.mspId===expectedOrg).map(d=>d.message??'');
+      if(!details.length && /chaincode response|evaluate call to endorser/i.test(error.message??'')) messages.push(error.message!);
+      for(const message of messages){
+        const reason=message.match(/\b(FORBIDDEN: certificate role not permitted|INVALID_HASH: expected lowercase sha256 digest)\b/);
+        if(!reason)continue;
+        const decision=reason[1];
+        return {decision,code:decision.split(':')[0],reference:proposal.getTransactionId(),
+          targetMSP:expectedOrg,grpcStatus:error.code,roleDecisionReached:decision==='FORBIDDEN: certificate role not permitted',
+          ...(testEvent ? {testEvent,evidenceHash} : {})};
+      }
+      throw new Error('LAB_PEER_DECISION_UNCONFIRMED');
+    }
+    throw new Error('LAB_EXPECTED_REJECTION_MISSING');
+  }
+
+  // This negative permission check carries only a public fixture ID and no receiving proof.
+  async evaluateA4Sender(identity: ClientIdentity, requestId: string) {
+    if (process.env.TRUSTGUARD_LOCAL_LAB_PEER_CHECKS !== '1' || this.config.channel !== 'batterybusiness' ||
+        this.config.chaincode !== 'battery' || !/^(localhost|127\.0\.0\.1):\d+$/.test(identity.gatewayEndpoint) ||
+        identity.name !== a4Handoff.actor || identity.mspId !== a4Handoff.sender || identity.role !== 'custodian' ||
+        !/^lab-a4-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(requestId)) {
+      throw new Error('LAB_NOT_ENABLED');
+    }
+    const { network } = await this.connection(identity);
+    const proposal = network.getContract(this.config.chaincode).newProposal('Execute', {
+      arguments: [JSON.stringify({ requestId, action: 'AcceptTransfer', data: { id: a4Handoff.transferId } })],
+      endorsingOrganizations: [a4Handoff.sender]
+    });
+    const evaluatedAt = new Date();
+    if (evaluatedAt.getTime() >= Date.parse(a4Handoff.expiresAt)) throw new Error('LAB_TRANSFER_EXPIRED');
+    try {
+      await proposal.evaluate();
+    } catch (error) {
+      const failure = error as {code?:number; details?:{mspId?:string; message?:string}[]};
+      const detail = failure.details?.find(d => d.mspId === a4Handoff.sender &&
+        /chaincode response \d+, FORBIDDEN: receiving custodian required\b/.test(d.message ?? ''));
+      const reason = detail?.message?.match(/\bFORBIDDEN: receiving custodian required\b/)?.[0];
+      if (!detail || !reason) throw new Error('LAB_PEER_DECISION_UNCONFIRMED');
+      return { decision:reason, code:reason.split(':')[0], targetMSP:detail.mspId, grpcStatus:failure.code,
+        reference:proposal.getTransactionId(), evaluatedAt:evaluatedAt.toISOString(), peerRespondedAt:new Date().toISOString() };
+    }
+    throw new Error('LAB_EXPECTED_REJECTION_MISSING');
+  }
+
   async blocks(identity: ClientIdentity, startBlock: bigint) {
     const { network } = await this.connection(identity);
     return network.getBlockEvents({ startBlock });

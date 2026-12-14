@@ -15,6 +15,7 @@ class QualityAnalyzer:
     def __init__(self, version: str = "quality-iforest-v1") -> None:
         self.version = version
         self.models: dict[tuple[str, str, str], IsolationForest] = {}
+        self.reference_ranges: dict[tuple[str, str, str], dict] = {}
         self.training_batches: set[str] = set()
 
     def fit(self, records: list[Measurement]) -> None:
@@ -25,14 +26,25 @@ class QualityAnalyzer:
                 groups[row.group].append(features)
                 self.training_batches.add(row.batch_id)
         fitted = {}
+        reference_ranges = {}
         for group, values in groups.items():
             if len(values) < 32:
                 continue
+            features = np.asarray(values)
+            quantiles = np.percentile(features, [5, 50, 95], axis=0).T
+            reference_ranges[group] = {
+                "count": len(values),
+                "features": dict(zip(
+                    ["capacity_mah", "resistance_uohm", "voltage_mv", "temperature_c"],
+                    quantiles.tolist(),
+                )),
+            }
             fitted[group] = IsolationForest(
                 n_estimators=128, contamination=0.05, random_state=20261115, n_jobs=1
-            ).fit(np.asarray(values))
+            ).fit(features)
         if not fitted:
             raise ValueError("at least 32 complete reference samples in one group required")
+        self.reference_ranges = reference_ranges
         self.models = fitted
 
     def analyze(self, row: Measurement) -> dict:

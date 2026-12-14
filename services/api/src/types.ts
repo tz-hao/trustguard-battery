@@ -17,7 +17,7 @@ export interface LedgerActor {
   identity: ClientIdentity;
   actorHash: string;
 }
-export interface AuthenticatedActor extends LedgerActor { identity: BusinessIdentity }
+export interface AuthenticatedActor extends LedgerActor { identity: BusinessIdentity; workspace?: 'business'|'management'; taskAsset?:string }
 export interface Command { requestId: string; action: string; data: Record<string, unknown> }
 export interface LedgerResult { requestId: string; txId: string; action: string; resourceId: string; version: number }
 export type TransactionStage = 'built' | 'endorsed' | 'submitted' | 'committed' | 'ledger-verified' | 'rejected' | 'invalid' | 'unknown';

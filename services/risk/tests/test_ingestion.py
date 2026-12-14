@@ -35,6 +35,31 @@ def test_source_tampering_or_replay_outside_interval_is_rejected():
         import_csv(content,"lab-source","batch-1",issued,signature,{"lab-source":private.public_key()},datetime(2026,11,17,13,tzinfo=timezone.utc))
 
 
+def test_short_clock_lead_waits_only_for_signed_inputs(monkeypatch):
+    from datetime import timedelta
+    from trustguard_risk import ingestion
+
+    content, private, issued, signature = fixture()
+    at = datetime.strptime(issued, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    early = at - timedelta(milliseconds=600)
+    times = iter((early, at, at - timedelta(seconds=3), early, early))
+    waits = []
+    monkeypatch.setattr(ingestion, "_utc_now", lambda: next(times))
+    monkeypatch.setattr(ingestion, "sleep", waits.append)
+    sources = {"lab-source": private.public_key()}
+    assert import_csv(content, "lab-source", "batch-1", issued, signature, sources)["measurements"]
+    assert waits == [0.6]
+    with pytest.raises(InvalidSignature):
+        import_csv(content+b"!", "lab-source", "batch-1", issued, signature, sources)
+    with pytest.raises(ValueError):
+        import_csv(content, "lab-source", "batch-1", issued, signature, sources, early)
+    with pytest.raises(ValueError):
+        import_csv(content, "lab-source", "batch-1", issued, signature, sources)
+    with pytest.raises(ValueError):
+        import_csv(content, "lab-source", "batch-1", issued, signature, sources)
+    assert waits == [0.6, 0.6]
+
+
 def test_signed_health_rejects_tampering_and_future_measurement():
     import json
     private=Ed25519PrivateKey.generate()

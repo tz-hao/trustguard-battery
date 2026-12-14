@@ -8,7 +8,7 @@ import { Database } from './database.js';
 import { FabricService } from './gateway.js';
 import { KeyVault } from './key-vault.js';
 import { requiredEnv, type Configuration } from './config.js';
-import { verifyPermit } from './cryptography.js';
+import { permitReady } from './cryptography.js';
 import type { ClientIdentity } from './types.js';
 
 const permitSchema = z.object({ claims: z.object({
@@ -52,9 +52,12 @@ async function main() {
         key = await vault.create(reportId);
       } else if (request.url === '/keys/open') {
         const permit = permitSchema.parse(body);
+        if (!await permitReady(permit.claims, permit.signature, permitPublicKey)) throw new Error('INVALID_PERMIT');
+        // Keep the replay check and reservation together after any wait.
         const now = Date.now();
         for (const [nonce, expires] of used) if (expires <= now) used.delete(nonce);
-        if (used.size > 10000 || used.has(permit.claims.nonce) || !verifyPermit(permit.claims, permit.signature, permitPublicKey, now)) throw new Error('INVALID_PERMIT');
+        if (used.size > 10000 || used.has(permit.claims.nonce) || Date.parse(permit.claims.expiresAt) <= now ||
+            Date.parse(permit.claims.issuedAt) > now) throw new Error('INVALID_PERMIT');
         used.set(permit.claims.nonce, Date.parse(permit.claims.expiresAt));
         const { rows } = await database.pool.query<{asset_id: string; owner_msp: string}>(`SELECT asset_id,owner_msp FROM reports WHERE id=$1`, [permit.claims.reportId]);
         const row = rows[0];

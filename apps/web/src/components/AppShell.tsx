@@ -1,41 +1,34 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { redirect, usePathname, useRouter } from 'next/navigation';
 import {
   Activity,
   ArrowLeftRight,
-  Bell,
   Building2,
   ClipboardCheck,
   Cpu,
-  Eye,
   FileSearch,
   FlaskConical,
   GitBranch,
-  KeyRound,
+  ChevronDown,
   LayoutDashboard,
-  Lock,
   LogOut,
   Menu,
-  Monitor,
-  PanelLeftClose,
-  PanelLeftOpen,
   QrCode,
   Search,
   Shield,
   X,
 } from 'lucide-react';
+import { leaveReceiptView, pendingReceipts } from '@/lib/pending-receipts';
 import { useIdentity } from './IdentityProvider';
 import { useToast } from './ToastProvider';
-import { OrgBadge } from './Badges';
+import { ORG_PROFILES } from '@/lib/types';
 import { TrustGuardBrandLogo } from './Visuals';
-import { LoginPortal } from '@/app/login/page';
-import { ORG_LABELS } from '@/lib/types';
+
 import {
   ALL_ROUTES,
-  CORE_IDENTITY_NAMES,
   canAccessRoute,
   getAllowedRoutes,
   getDefaultRouteForActor,
@@ -43,7 +36,9 @@ import {
 } from '@/lib/permissions';
 
 const ROUTE_ICONS: Record<RoutePath, React.ComponentType<{ className?: string }>> = {
-  '/': LayoutDashboard,
+  '/enterprise': LayoutDashboard,
+  '/pack-journey': GitBranch,
+  '/events': ClipboardCheck,
   '/identity': QrCode,
   '/inspections': Activity,
   '/trace': GitBranch,
@@ -53,19 +48,20 @@ const ROUTE_ICONS: Record<RoutePath, React.ComponentType<{ className?: string }>
   '/policies': Shield,
   '/lab': FlaskConical,
   '/audit': FileSearch,
+  '/investigation-audit': FileSearch,
   '/organizations': Building2,
 };
 
-const ORG_AVATAR: Record<string, { char: string; bg: string }> = {
-  CellOrgMSP: { char: '电', bg: 'bg-brand' },
-  PackOrgMSP: { char: '装', bg: 'bg-teal' },
-  LabOrgMSP: { char: '检', bg: 'bg-info' },
-  RecycleOrgMSP: { char: '回', bg: 'bg-success' },
-};
+const RecoveredReceipt = React.lazy(() => import('./PendingReceipts'));
 
-interface HeaderTelemetry {
-  alertsCount: number;
-  recentRejections: { requestId: string; action: string; errorCode: string | null }[];
+// Snapshot prior requests only on entry. A new operation keeps the form's
+// own progress and read-back controls until the user leaves that view.
+function PendingReceipts({scope}:{scope:string}) {
+  const [rows] = useState(() => pendingReceipts(scope));
+  useLayoutEffect(() => leaveReceiptView, []);
+  return rows.length > 0 && <React.Suspense fallback={<p role="status">正在恢复待核对单号…</p>}>
+    {rows.map(row => <RecoveredReceipt key={row.requestId} scope={scope} row={row}/>)}
+  </React.Suspense>;
 }
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -78,84 +74,46 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     authenticated,
     loading: identityLoading,
     switching,
-    roleScoped,
-    setRoleScoped,
-    presentationMode,
-    setPresentationMode,
     switchActor,
     logout,
   } = useIdentity();
 
   const [quickCode, setQuickCode] = useState('');
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [notifOpen, setNotifOpen] = useState(false);
-  const [telemetry, setTelemetry] = useState<HeaderTelemetry>({
-    alertsCount: 0,
-    recentRejections: [],
-  });
-  const notifRef = useRef<HTMLDivElement>(null);
-
+  const mobileMenu = useRef<HTMLDialogElement>(null);
+  function closeMenu() { mobileMenu.current?.close(); }
   useEffect(() => {
-    if (!notifOpen) return;
-    function onPointerDown(e: MouseEvent) {
-      if (notifRef.current && !notifRef.current.contains(e.target as Node)) {
-        setNotifOpen(false);
-      }
-    }
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') setNotifOpen(false);
-    }
-    document.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [notifOpen]);
+    const media = matchMedia('(min-width: 1024px)');
+    const onChange = () => { if (media.matches) closeMenu(); };
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
+  const collapseTimer = useRef<number | undefined>(undefined);
+  function cancelCollapse() {
+    window.clearTimeout(collapseTimer.current);
+  }
+  useEffect(() => cancelCollapse, []);
 
-  useEffect(() => {
-    if (!actor?.name || !authenticated || pathname === '/login') return;
-    let active = true;
-    void (async () => {
-      try {
-        const res = await fetch('/api/bff/dashboard', { cache: 'no-store' });
-        if (!active || !res.ok) return;
-        const json = (await res.json()) as {
-          summary?: { rejectedTxCount?: number; rejectedAssets?: number };
-          recentRejections?: { requestId: string; action: string; errorCode: string | null }[];
-        };
-        setTelemetry({
-          alertsCount: (json.summary?.rejectedTxCount ?? 0) + (json.summary?.rejectedAssets ?? 0),
-          recentRejections: json.recentRejections?.slice(0, 5) ?? [],
-        });
-      } catch {
-        // ignore telemetry errors
+  // A control next to the rail must stay under the pointer until the click ends.
+  function deferCollapse(rail: HTMLElement) {
+    cancelCollapse();
+    function settle() {
+      if (!rail.isConnected || rail.matches(':hover') || rail.querySelector(':focus-visible')) return;
+      if (document.documentElement.matches(':active')) {
+        collapseTimer.current = window.setTimeout(settle, 100);
+        return;
       }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [pathname, actor?.name, authenticated]);
+      setSidebarCollapsed(true);
+    }
+    collapseTimer.current = window.setTimeout(settle, 120);
+  }
 
   const allowedSet = useMemo(() => new Set<RoutePath>(getAllowedRoutes(actor)), [actor]);
 
-  const permittedGroups = useMemo(() => {
+  const displayedGroups = useMemo(() => {
     const groupsMap = new Map<string, typeof ALL_ROUTES>();
     for (const route of ALL_ROUTES) {
-      if (!roleScoped || allowedSet.has(route.href)) {
-        const list = groupsMap.get(route.group) ?? [];
-        list.push(route);
-        groupsMap.set(route.group, list);
-      }
-    }
-    return Array.from(groupsMap.entries()).map(([group, items]) => ({ group, items }));
-  }, [allowedSet, roleScoped]);
-
-  const roleFilteredGroups = useMemo(() => {
-    const groupsMap = new Map<string, typeof ALL_ROUTES>();
-    for (const route of ALL_ROUTES) {
-      if (allowedSet.has(route.href)) {
+      if (allowedSet.has(route.href) && !(route.parent && allowedSet.has(route.parent))) {
         const list = groupsMap.get(route.group) ?? [];
         list.push(route);
         groupsMap.set(route.group, list);
@@ -164,49 +122,50 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return Array.from(groupsMap.entries()).map(([group, items]) => ({ group, items }));
   }, [allowedSet]);
 
-  const groupedIdentities = useMemo(() => {
-    const coreByOrg: Record<string, typeof identities> = {};
-    const aux: typeof identities = [];
-    for (const item of identities) {
-      if (CORE_IDENTITY_NAMES.has(item.name)) {
-        (coreByOrg[item.mspId] ??= []).push(item);
-      } else {
-        aux.push(item);
-      }
+  const desktopNav = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const nav = desktopNav.current;
+    const active = nav?.querySelector<HTMLElement>('a[aria-current="page"]');
+    if (!nav) return;
+    if (!active) {
+      nav.removeAttribute('data-indicator');
+      return;
     }
-    return { coreByOrg, aux };
-  }, [identities]);
+    const alignIndicator = () => {
+      if (!nav.clientWidth) return;
+      nav.style.setProperty('--active-top', `${active.offsetTop}px`);
+      nav.style.setProperty('--active-height', `${active.offsetHeight}px`);
+      nav.dataset.indicator = 'ready';
+    };
+    alignIndicator();
+    const observer = new ResizeObserver(alignIndicator);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [pathname, displayedGroups, authenticated, identityLoading]);
 
-  // Explicit /login route -> always show full-screen LoginPortal
-  if (pathname === '/login') {
-    return <LoginPortal />;
-  }
+  if (pathname === '/login' || pathname === '/manage/login' || pathname === '/manage') return <>{children}</>;
 
   // Strict Session Gate: NEVER flash backend workspace before session verification finishes
   if (identityLoading) {
     return (
-      <div className="login-tech-canvas flex min-h-screen flex-col items-center justify-center gap-4 px-4 text-white">
-        <TrustGuardBrandLogo size="lg" className="logo-breathing-halo" />
-        <div className="text-center">
-          <div className="text-base font-bold tracking-wide">智权链 · 锂安溯</div>
-          <div className="mt-1 text-xs text-slate-300">正在核验当前会话身份...</div>
-        </div>
+      <div className="flex min-h-dvh items-center justify-center gap-3 text-ink-secondary" role="status">
+        <TrustGuardBrandLogo size="sm" />
+        <span className="text-base">正在核验登录身份…</span>
       </div>
     );
   }
 
-  // Unauthenticated visit to any route -> render LoginPortal directly
-  if (!authenticated) {
-    return <LoginPortal />;
-  }
+  if (!authenticated) redirect('/login');
 
   const currentLocation =
-    ALL_ROUTES.find(item => (item.href === '/' ? pathname === '/' : pathname.startsWith(item.href))) ??
+    ALL_ROUTES.find(item => pathname.startsWith(item.href)) ??
     ALL_ROUTES[0];
+  const activeRoute = currentLocation.parent && allowedSet.has(currentLocation.parent)
+    ? currentLocation.parent : currentLocation.href;
 
-  const routeBlocked = roleScoped && Boolean(actor) && !canAccessRoute(actor, pathname);
-  const displayedGroups = roleFilteredGroups.length > 0 ? roleFilteredGroups : permittedGroups;
-  const avatarMeta = ORG_AVATAR[actor?.mspId ?? ''] ?? { char: '链', bg: 'bg-brand' };
+  const showRoleSelector = actor?.workspace !== 'management' || identities.length > 1;
+  // A role switch can leave a cached page from the previous session on screen.
+  if (actor && !canAccessRoute(actor, pathname)) redirect(getDefaultRouteForActor(actor));
 
   function handleQuickSearch(e: React.FormEvent) {
     e.preventDefault();
@@ -216,143 +175,48 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   async function handleLogout() {
-    setMobileNavOpen(false);
-    await logout();
+    closeMenu();
+    try { await logout(); }
+    catch {
+      notify({ tone: 'error', title: '退出未完成，请重试' });
+      return;
+    }
     notify({ tone: 'info', title: '已退出当前岗位', description: '请重新选择企业与岗位登录' });
     router.push('/login');
   }
 
-  function renderSidebarBody(collapsed: boolean) {
+  function renderSidebarBody(collapsed: boolean, navRef?: React.Ref<HTMLElement>) {
     return (
-      <div className="flex h-full flex-col justify-between border-r border-[#1a3454] bg-gradient-to-b from-[#071324] via-[#0c1e34] to-[#081526] text-slate-200">
-        <div className="overflow-y-auto">
-          <div
-            className={`flex items-center border-b border-[#1a3454] py-4 ${
-              collapsed ? 'justify-center px-2' : 'justify-between gap-2 px-4'
-            }`}
-          >
-            <Link
-              href={getDefaultRouteForActor(actor)}
-              onClick={() => setMobileNavOpen(false)}
-              className="flex min-w-0 items-center gap-2.5"
-              title="智权链 · 锂安溯"
-            >
+      <div className="workspace-sidebar" data-collapsed={collapsed}>
+        <div className="min-h-0 overflow-y-auto overflow-x-hidden">
+          <div className="rail-brand">
+            <Link href={getDefaultRouteForActor(actor)} onClick={closeMenu} aria-label="智权链 · 锂安溯">
               <TrustGuardBrandLogo size="sm" />
-              {!collapsed && (
-                <div className="min-w-0">
-                  <div className="truncate text-sm font-bold tracking-wide text-white">智权链 · 锂安溯</div>
-                  <div className="truncate text-[11px] font-medium text-teal-300">动力电池溯源工作台</div>
-                </div>
-              )}
+              <span className="rail-label"><strong>智权链 · 锂安溯</strong><small>{actor?.workspace === 'management' ? '企业管理工作台' : '动力电池溯源工作台'}</small></span>
             </Link>
-            {!collapsed && (
-              <button
-                type="button"
-                onClick={() => setSidebarCollapsed(true)}
-                title="收起侧边栏"
-                aria-label="收起侧边栏"
-                className="hidden cursor-pointer rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white lg:inline-flex"
-              >
-                <PanelLeftClose className="h-4 w-4" />
-              </button>
-            )}
           </div>
-
-          {collapsed && (
-            <div className="mt-2 hidden justify-center lg:flex">
-              <button
-                type="button"
-                onClick={() => setSidebarCollapsed(false)}
-                title="展开侧边栏"
-                aria-label="展开侧边栏"
-                className="cursor-pointer rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
-              >
-                <PanelLeftOpen className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-
-          <nav className={`space-y-4 ${collapsed ? 'p-2' : 'p-3'}`} aria-label="主导航">
+          <nav ref={navRef} aria-label="主导航">
             {displayedGroups.map(section => (
               <div key={section.group}>
-                {!collapsed && (
-                  <div className="mb-1.5 px-3 text-[11px] font-semibold tracking-wide text-slate-400">
-                    {section.group}
-                  </div>
-                )}
-                <div className="space-y-1">
-                  {section.items.map(item => {
-                    const Icon = ROUTE_ICONS[item.href];
-                    const active = item.href === '/' ? pathname === '/' : pathname.startsWith(item.href);
-                    return (
-                      <Link
-                        key={item.href}
-                        href={item.href}
-                        title={collapsed ? item.label : undefined}
-                        onClick={() => setMobileNavOpen(false)}
-                        className={`group relative flex items-center rounded-xl py-2.5 text-[13px] font-medium transition ${
-                          collapsed ? 'justify-center px-2' : 'gap-2.5 px-3'
-                        } ${
-                          active
-                            ? 'bg-gradient-to-r from-brand to-brand/80 text-white shadow-md shadow-brand/25'
-                            : 'text-slate-300 hover:bg-[#152f4c] hover:text-white'
-                        }`}
-                      >
-                        {active && (
-                          <span className="absolute top-2 bottom-2 left-0 w-1 rounded-r-full bg-gradient-to-b from-sky-300 to-teal-300" />
-                        )}
-                        <Icon
-                          className={`h-4 w-4 shrink-0 transition-transform duration-150 ${
-                            active ? 'text-white' : 'text-slate-400 group-hover:translate-x-0.5 group-hover:text-teal-300'
-                          }`}
-                        />
-                        {!collapsed && <span className="truncate">{item.label}</span>}
-                      </Link>
-                    );
-                  })}
-                </div>
+                <div className="rail-group rail-label">{section.group}</div>
+                {section.items.map(item => {
+                  const Icon = ROUTE_ICONS[item.href];
+                  const active = activeRoute === item.href;
+                  return (
+                    <Link key={item.href} href={item.href} aria-label={item.label} title={collapsed ? item.label : undefined}
+                      aria-current={active ? 'page' : undefined} className="rail-item" onClick={closeMenu}>
+                      <Icon className="size-[18px] shrink-0" />
+                      <span className="rail-label">{item.label}</span>
+                    </Link>
+                  );
+                })}
               </div>
             ))}
           </nav>
         </div>
-
-        {/* Bottom Current Role Card & Logout / Switch Role Button */}
-        <div
-          className={`m-3 rounded-2xl border border-[#1d3958] bg-[#071323]/95 text-xs text-slate-300 ${
-            collapsed ? 'p-2' : 'space-y-2.5 p-3'
-          }`}
-        >
-          {actor && (
-            <div className={`flex items-center ${collapsed ? 'justify-center' : 'gap-2.5'}`}>
-              <div className="relative shrink-0">
-                <div
-                  className={`flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold text-white shadow-sm ${avatarMeta.bg}`}
-                >
-                  {avatarMeta.char}
-                </div>
-                <span className="absolute -right-0.5 -bottom-0.5 flex h-2.5 w-2.5">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full border border-[#071323] bg-emerald-400" />
-                </span>
-              </div>
-              {!collapsed && (
-                <div className="min-w-0">
-                  <div className="truncate font-bold text-white">{actor.roleLabel}</div>
-                  <div className="mt-0.5 truncate text-[11px] text-slate-400">{actor.orgLabel.split(' ')[0]}</div>
-                </div>
-              )}
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            title="退出当前登录，返回登录页"
-            className={`inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#23456d] bg-[#10243a] text-xs font-semibold text-white transition hover:border-teal-400/50 hover:bg-[#17324f] ${
-              collapsed ? 'mt-2 p-2' : 'px-3 py-2'
-            }`}
-          >
-            <LogOut className="h-3.5 w-3.5 shrink-0 text-teal-300" />
-            {!collapsed && <span>退出登录</span>}
+        <div className="rail-footer">
+          <button type="button" className="rail-item" onClick={() => void handleLogout()} aria-label="退出登录" title={collapsed ? "退出登录" : undefined}>
+            <LogOut size={18} /><span className="rail-label">退出登录</span>
           </button>
         </div>
       </div>
@@ -360,59 +224,68 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <div className="flex min-h-screen text-ink">
-      {/* Desktop Collapsible Sidebar (248px <-> 76px), auto-hidden in Big-Screen Mode */}
+    <div className="flex min-h-screen text-ink workspace-shell">
       <aside
-        className={`presentation-sidebar-hide sticky top-0 hidden h-screen shrink-0 transition-[width] duration-200 lg:block ${
-          sidebarCollapsed ? 'w-[76px]' : 'w-[248px]'
-        }`}
+        className={`workspace-rail sticky top-0 z-40 hidden h-dvh shrink-0 overflow-hidden lg:block ${sidebarCollapsed ? 'w-[76px]' : 'w-[224px]'}`}
+        onPointerEnter={e => {
+          if (e.pointerType === 'mouse') { cancelCollapse(); setSidebarCollapsed(false); }
+        }}
+        onPointerLeave={e => { if (e.pointerType === 'mouse') deferCollapse(e.currentTarget); }}
+        onFocusCapture={e => {
+          if (e.target.matches(':focus-visible')) { cancelCollapse(); setSidebarCollapsed(false); }
+        }}
+        onBlurCapture={e => {
+          if (!e.currentTarget.contains(e.relatedTarget) && !e.currentTarget.matches(':hover')) deferCollapse(e.currentTarget);
+        }}
       >
-        {renderSidebarBody(sidebarCollapsed)}
+        {renderSidebarBody(sidebarCollapsed, desktopNav)}
       </aside>
 
       {/* Mobile Drawer Sidebar */}
-      {mobileNavOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
-          <div className="w-[248px] shrink-0">{renderSidebarBody(false)}</div>
-          <div className="flex-1 bg-[#06101e]/65 backdrop-blur-[2px]" onClick={() => setMobileNavOpen(false)} />
+      <dialog ref={mobileMenu} aria-label="工作台导航" className="workspace-mobile-nav"
+        onClick={e => { if (e.target === e.currentTarget) closeMenu(); }}>
+        <div className="relative h-full">
+          <button className="mobile-dismiss" type="button" aria-label="关闭菜单" onClick={closeMenu}><X size={18}/></button>
+          {renderSidebarBody(false)}
         </div>
-      )}
+      </dialog>
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Bar (64px) */}
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-line/85 bg-white/88 px-4 backdrop-blur-md sm:px-6">
+        <header className="workspace-toolbar sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-line/85 bg-white/88 px-4 backdrop-blur-md sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
-              onClick={() => setMobileNavOpen(true)}
+              onClick={() => mobileMenu.current?.showModal()}
               className="cursor-pointer rounded-lg border border-line p-1.5 text-ink hover:bg-subtle lg:hidden"
               aria-label="打开菜单"
             >
               <Menu className="h-4 w-4" />
             </button>
 
-            <div className="hidden items-center gap-2 text-xs sm:flex">
+            <div className="work-crumbs hidden shrink-0 items-center gap-2 text-base sm:flex">
               <span className="text-ink-secondary">{currentLocation.group}</span>
               <span className="text-ink-muted">/</span>
-              <span className="font-bold text-navy-900">{currentLocation.label}</span>
+              <span key={pathname} className="work-crumb font-bold text-navy-900">{currentLocation.label}</span>
             </div>
 
-            <form onSubmit={handleQuickSearch} className="hidden items-center gap-1.5 md:flex">
-              <div className="relative w-56 transition-[width] duration-200 focus-within:w-72 xl:w-64 xl:focus-within:w-80">
-                <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-ink-muted" />
+            {actor && !actor.taskAsset && pathname !== '/identity' && allowedSet.has('/identity') && <form onSubmit={handleQuickSearch} className="hidden min-w-0 items-center gap-1.5 md:flex">
+              <div className="relative w-40 min-w-0 transition-[width] duration-200 lg:w-48 xl:w-64 xl:focus-within:w-80">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-ink-muted" />
                 <input
                   type="text"
                   value={quickCode}
                   onChange={e => setQuickCode(e.target.value.toUpperCase())}
-                  placeholder="快速检索 24 位电池编码..."
-                  className="mono w-full rounded-xl border border-line bg-canvas py-1.5 pr-6 pl-8 text-xs text-ink outline-none transition focus:border-brand focus:bg-white focus:ring-2 focus:ring-brand/15"
+                  aria-label="快速检索电池编码"
+                  placeholder="24 位电池编码"
+                  className="mono h-10 w-full rounded-lg border border-line bg-canvas px-8 text-sm text-ink outline-none transition focus:border-brand focus:bg-white focus:ring-2 focus:ring-brand/15"
                 />
                 {quickCode && (
                   <button
                     type="button"
                     onClick={() => setQuickCode('')}
                     aria-label="清空编码"
-                    className="absolute top-2 right-2 cursor-pointer text-ink-muted hover:text-ink"
+                    className="absolute top-1/2 right-0 -translate-y-1/2 cursor-pointer rounded p-2 text-ink-secondary hover:text-ink"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -420,217 +293,56 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
               <button
                 type="submit"
-                className="cursor-pointer rounded-xl bg-brand px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-brand-hover"
+                className="work-primary shrink-0"
               >
                 查询
               </button>
-            </form>
+            </form>}
           </div>
 
           {/* Right Tools & Current Role */}
           <div className="flex items-center gap-2">
-            {!roleScoped && (
-              <button
-                type="button"
-                onClick={() => {
-                  setRoleScoped(true);
-                  notify({
-                    tone: 'info',
-                    title: '已恢复岗位权限视图',
-                    description: '导航与操作入口已按当前登录岗位收口',
-                  });
-                }}
-                title="当前处于全局演示视图，点击恢复岗位权限视图"
-                className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs font-semibold text-[#9a6309] transition hover:bg-warning/20"
-              >
-                <Lock className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">恢复岗位视图</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                const next = !presentationMode;
-                setPresentationMode(next);
-                notify({
-                  tone: 'info',
-                  title: next ? '已开启大屏演示模式' : '已退出大屏演示模式',
-                  description: next ? '已隐藏侧边栏并放大视图字号' : '已恢复标准工作台布局',
-                });
-              }}
-              title={presentationMode ? '退出大屏模式' : '开启大屏模式'}
-              style={presentationMode ? { backgroundColor: '#2563EB', borderColor: '#2563EB', color: '#FFFFFF' } : undefined}
-              className={`${presentationMode ? 'inline-flex' : 'hidden md:inline-flex'} cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
-                presentationMode
-                  ? 'shadow-xs hover:brightness-110'
-                  : 'border-line bg-canvas text-ink-secondary hover:bg-subtle hover:text-ink'
-              }`}
-            >
-              <Monitor className="h-3.5 w-3.5" style={presentationMode ? { color: '#FFFFFF' } : undefined} />
-              <span style={presentationMode ? { color: '#FFFFFF' } : undefined}>{presentationMode ? '退出大屏' : '大屏'}</span>
-            </button>
-
-            {/* Notification Bell */}
-            <div className="relative" ref={notifRef}>
-              <button
-                type="button"
-                onClick={() => setNotifOpen(v => !v)}
-                className="relative cursor-pointer rounded-xl border border-line bg-canvas p-2 text-ink transition hover:bg-subtle"
-                aria-label="安全通知"
-                aria-expanded={notifOpen}
-              >
-                <Bell className="h-4 w-4" />
-                {telemetry.alertsCount > 0 && (
-                  <span className="mono absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-danger px-1 text-[9px] font-bold text-white shadow-xs">
-                    {telemetry.alertsCount}
-                  </span>
-                )}
-              </button>
-
-              {notifOpen && (
-                <div className="animate-page-in absolute right-0 mt-2 w-80 rounded-2xl border border-line bg-white p-3.5 shadow-xl">
-                  <div className="mb-2.5 flex items-center justify-between text-xs font-bold text-ink">
-                    <span>安全拦截与告警通知</span>
-                    <button
-                      type="button"
-                      onClick={() => setNotifOpen(false)}
-                      className="cursor-pointer text-ink-secondary hover:text-ink"
-                    >
-                      关闭
-                    </button>
-                  </div>
-                  {telemetry.recentRejections.length === 0 ? (
-                    <div className="py-4 text-center text-xs text-ink-secondary">暂无最新告警</div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {telemetry.recentRejections.map(r => (
-                        <div
-                          key={r.requestId}
-                          className="rounded-xl border border-danger/25 bg-danger/5 px-2.5 py-2 text-xs"
-                        >
-                          <div className="flex items-center justify-between font-semibold text-ink">
-                            <span>{r.action}</span>
-                            <span className="mono text-[11px] text-danger">{r.errorCode ?? 'REJECTED'}</span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
             {/* Role Selector */}
-            <div className="flex min-w-0 items-center gap-2 rounded-xl border border-line bg-subtle/80 px-2.5 py-1.5">
-              <KeyRound className="h-3.5 w-3.5 shrink-0 text-brand" />
-              {actor && (
-                <span className="hidden sm:inline-flex">
-                  <OrgBadge mspId={actor.mspId} />
-                </span>
-              )}
-              <select
+            <div className="workspace-role" aria-busy={switching}>
+              <span className="workspace-role-caption" aria-hidden={showRoleSelector}>
+                <span className="workspace-role-org">{ORG_PROFILES.find(org => org.mspId === actor?.mspId)?.shortName}</span>
+                <strong key={actor?.name}>{actor?.roleLabel ?? '加载中…'}</strong>
+              </span>
+              <span key={actor?.name} aria-hidden={showRoleSelector} className="workspace-role-code">{actor?.name}</span>
+              {showRoleSelector && <><select
+                className="workspace-role-select"
                 aria-label="切换服务端 mTLS 白名单身份"
                 disabled={switching || identities.length === 0}
                 value={actor?.name ?? ''}
                 onChange={e => {
                   if (e.target.value) {
                     const nextId = identities.find(i => i.name === e.target.value);
-                    void switchActor(e.target.value);
-                    if (nextId) {
+                    void switchActor(e.target.value).then(() => {
+                      if (!nextId) return;
                       notify({
                         tone: 'info',
                         title: `已切换身份：${nextId.roleLabel}`,
                         description: nextId.orgLabel.split(' ')[0],
                       });
-                    }
+                    }).catch(() => notify({ tone: 'error', title: '岗位切换未完成', description: '请核对当前企业和岗位后重试。' }));
                   }
                 }}
-                className="max-w-[140px] cursor-pointer truncate bg-transparent text-xs font-semibold text-ink outline-none sm:max-w-[190px]"
               >
                 {!actor && <option value="">加载中...</option>}
-                {Object.entries(groupedIdentities.coreByOrg).map(([msp, items]) => (
-                  <optgroup key={`core-${msp}`} label={ORG_LABELS[msp]?.split(' ')[0] ?? msp}>
-                    {items.map(item => (
-                      <option key={item.name} value={item.name}>
-                        {item.roleLabel} ({item.name})
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-                {groupedIdentities.aux.length > 0 && (
-                  <optgroup label="其他岗位角色">
-                    {groupedIdentities.aux.map(item => (
-                      <option key={item.name} value={item.name}>
-                        {item.roleLabel} ({item.name})
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
+                {actor?.taskAsset && <option value={actor.name}>{actor.roleLabel} · {actor.name} · 任务岗位</option>}
+                {identities.map(i=><option key={i.name} value={i.name}>{i.roleLabel} · {i.name}</option>)}
               </select>
+              <ChevronDown aria-hidden="true" className="workspace-role-chevron" /></>}
             </div>
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1600px] flex-1 p-4 sm:p-6">
+        <main data-route={pathname} className="workspace-content mx-auto w-full max-w-[1600px] flex-1 p-4 sm:p-6">
           <div key={pathname} className="animate-page-in">
-            {routeBlocked && actor ? (
-              <div className="mx-auto my-8 max-w-xl">
-                <div className="card-surface card-accent-amber space-y-4 p-6">
-                  <div className="flex items-start gap-3">
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-warning/15 text-warning">
-                      <Lock className="h-5 w-5" />
-                    </div>
-                    <div className="space-y-1">
-                      <h1 className="text-base font-bold text-ink">当前岗位无权访问「{currentLocation.label}」</h1>
-                      <p className="text-xs leading-relaxed text-ink-secondary">
-                        您当前登录身份为{' '}
-                        <strong className="text-ink">
-                          {actor.orgLabel.split(' ')[0]} · {actor.roleLabel}
-                        </strong>
-                        ，请前往您的岗位工作台或切换登录角色。
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="subtle-surface p-3.5">
-                    <div className="mb-2 text-xs font-semibold text-ink-secondary">当前岗位可用模块：</div>
-                    <div className="flex flex-wrap gap-2">
-                      {ALL_ROUTES.filter(r => allowedSet.has(r.href)).map(r => (
-                        <Link
-                          key={r.href}
-                          href={r.href}
-                          className="rounded-lg border border-brand/30 bg-white px-3 py-1.5 text-xs font-semibold text-brand transition hover:bg-brand hover:text-white"
-                        >
-                          前往 {r.label}
-                        </Link>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => void handleLogout()}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-navy-900 px-4 py-2 text-xs font-semibold text-white hover:bg-navy-800"
-                    >
-                      <LogOut className="h-3.5 w-3.5" />
-                      切换登录角色
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRoleScoped(false)}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-white px-4 py-2 text-xs font-semibold text-ink-secondary hover:border-brand/40 hover:text-ink"
-                    >
-                      <Eye className="h-3.5 w-3.5" />
-                      临时切换至全局演示视图
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              children
-            )}
+            {switching ? <p role="status">正在切换岗位…</p> : <React.Fragment key={actor?.receiptScope ?? actor?.name}>
+              {actor?.receiptScope && <PendingReceipts scope={actor.receiptScope} />}
+              {children}
+            </React.Fragment>}
           </div>
         </main>
       </div>

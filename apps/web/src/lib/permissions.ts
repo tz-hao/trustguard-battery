@@ -1,7 +1,9 @@
-import type { OrganizationMSP, PublicIdentity } from './types';
+import type { BatteryAssetView, OrganizationMSP, PublicIdentity } from './types';
 
 export type RoutePath =
-  | '/'
+  | '/enterprise'
+  | '/events'
+  | '/pack-journey'
   | '/identity'
   | '/inspections'
   | '/trace'
@@ -11,102 +13,61 @@ export type RoutePath =
   | '/policies'
   | '/lab'
   | '/audit'
-  | '/organizations';
+  | '/organizations'
+  | '/investigation-audit';
 
-export interface RouteMeta {
+interface RouteMeta {
   href: RoutePath;
+  /** Secondary views keep their own route checks and share a single sidebar entry. */
+  parent?: RoutePath;
   group: string;
   label: string;
   shortDesc: string;
 }
 
 export const ALL_ROUTES: RouteMeta[] = [
-  { href: '/', group: '工作台', label: '安全驾驶舱', shortDesc: '全局态势、资产分布与链上同步监控' },
+  { href: '/enterprise', group: '企业工作台', label: '企业概况', shortDesc: '本企业的管理事项与待办' },
+  { href: '/pack-journey', group: '企业工作台', label: '电池溯源', shortDesc: '按电池码查询机构足迹与链上记录' },
+  { href: '/events', group: '企业工作台', label: '异常与复核', shortDesc: '接办异常、补充依据与跨机构复核' },
   { href: '/identity', group: '电池管理', label: '电池数字身份', shortDesc: 'GB/T 34014 按码查档、批次建档与生命周期推进' },
   { href: '/inspections', group: '电池管理', label: '质量检测中心', shortDesc: '加密检测报告签发、AI 筛查与独立复检' },
   { href: '/trace', group: '电池管理', label: '电池谱系追溯', shortDesc: '批次/单电芯谱系图谱与装配供货管理' },
   { href: '/approvals', group: '企业协作', label: '联合审批中心', shortDesc: 'PACK 放行申请与多组织背书会签' },
   { href: '/transfers', group: '企业协作', label: '企业交接管理', shortDesc: '四阶段跨企业双向交接与退役回收移交' },
-  { href: '/risk', group: '智能风控', label: 'AI 风险分析', shortDesc: 'Isolation Forest 异常检测与 NetworkX 合谋分析' },
-  { href: '/policies', group: '智能风控', label: '安全策略管理', shortDesc: '策略隔离预演、四组织会签与版本激活' },
-  { href: '/lab', group: '区块链安全', label: '安全攻防实验室', shortDesc: 'A1–A8 越权/伪造/重放攻防实链演练' },
-  { href: '/audit', group: '区块链安全', label: '区块链审计中心', shortDesc: '幂等交易对账、Ed25519 日志与链上摘要锚定' },
-  { href: '/organizations', group: '系统管理', label: '组织与权限管理', shortDesc: '四组织联盟拓扑与 mTLS 身份白名单治理' },
+  { href: '/risk', parent: '/events', group: '企业工作台', label: 'AI 风险分析', shortDesc: '按触发原因复核本企业风险凭证' },
+  { href: '/audit', group: '安全与治理', label: '审计中心', shortDesc: '核对交易、签名日志和链上摘要' },
+  { href: '/investigation-audit', parent: '/audit', group: '安全与治理', label: '调查记录', shortDesc: '核对本机构的调查任务与证据引用' },
+  { href: '/policies', group: '安全与治理', label: '安全策略管理', shortDesc: '策略隔离预演、四组织会签与版本激活' },
+  { href: '/lab', group: '安全与治理', label: '安全攻防实验室', shortDesc: '查看本机构安全场景和核验回执' },
+  { href: '/organizations', group: '安全与治理', label: '组织与权限', shortDesc: '核对联盟岗位与当前访问范围' },
 ];
 
-/**
- * 14 核心实战业务岗位（覆盖 4 家机构在完整生命周期闭环中实际参与背书的核心证书）
- * 其余 14 个证书保留为辅助/四方会签/只读观察证书，可在登录页及组织管理页展开切换。
- */
-export const CORE_IDENTITY_NAMES: ReadonlySet<string> = new Set([
-  // 电芯制造企业 CellOrgMSP (3)
-  'cell-manufacturer',
-  'cell-approver',
-  'cell-admin',
-  // PACK 装配企业 PackOrgMSP (6)
-  'pack-manufacturer',
-  'pack-assembler',
-  'pack-release',
-  'pack-approver',
-  'pack-custodian',
-  'pack-operator',
-  // 第三方检测机构 LabOrgMSP (3)
-  'lab-inspector',
-  'lab-approver',
-  'lab-auditor',
-  // 退役回收企业 RecycleOrgMSP (2)
-  'recycle-custodian',
-  'recycle-recycler',
-]);
+export const BUSINESS_ROLES: Record<string, string> = {
+  'cell-manufacturer':'电芯建档员', 'cell-approver':'电芯审批员',
+  'pack-manufacturer':'电池建档员', 'pack-assembler':'装配员', 'pack-release':'放行员',
+  'pack-approver':'装配审批员', 'pack-custodian':'交接员', 'pack-operator':'生命周期管理员',
+  'lab-inspector':'质量检测员', 'lab-auditor':'独立复检员', 'lab-approver':'质检审批员',
+  'recycle-custodian':'回收交接员', 'recycle-recycler':'回收处理员', 'recycle-approver':'回收审批员',
+};
+export const CORE_IDENTITY_NAMES = new Set(Object.keys(BUSINESS_ROLES));
+export const ADMIN_NAMES: Record<OrganizationMSP,string> = {
+  CellOrgMSP:'cell-admin', PackOrgMSP:'pack-admin', LabOrgMSP:'lab-admin', RecycleOrgMSP:'recycle-admin',
+};
+export const AUDITOR_NAMES: Record<OrganizationMSP, string> = {
+  CellOrgMSP: 'cell-auditor', PackOrgMSP: 'pack-auditor', LabOrgMSP: 'lab-auditor', RecycleOrgMSP: 'recycle-auditor',
+};
+type Workspace = 'business' | 'management';
+export function workspaceRoster(identities: PublicIdentity[], workspace: Workspace, org?: string, currentRole?: string) {
+  return identities.filter(i => {
+    if (org && i.mspId !== org) return false;
+    if (workspace === 'business') return CORE_IDENTITY_NAMES.has(i.name);
+    if (currentRole === 'auditor') return i.role === 'auditor' && AUDITOR_NAMES[i.mspId] === i.name;
+    return (!currentRole || currentRole === 'admin') && i.role === 'admin' && ADMIN_NAMES[i.mspId] === i.name;
+  }).map(i => ({ ...i, workspace, roleLabel: workspace === 'business' ? BUSINESS_ROLES[i.name]
+    : i.role === 'auditor' ? '独立复核员' : '企业管理员' }));
+}
 
-export const ORG_PROFILES: {
-  mspId: OrganizationMSP;
-  shortName: string;
-  name: string;
-  tagline: string;
-  peerPort: string;
-  accent: string;
-  badgeBg: string;
-}[] = [
-  {
-    mspId: 'CellOrgMSP',
-    shortName: '电芯制造企业',
-    name: '电芯制造企业 (CellOrg)',
-    tagline: '负责原料与电芯批次建档、24 位国标编码注册及供货授权',
-    peerPort: 'Peer :17051',
-    accent: '#2563EB',
-    badgeBg: 'bg-blue-500/12 text-blue-700 border-blue-500/25',
-  },
-  {
-    mspId: 'PackOrgMSP',
-    shortName: 'PACK 装配企业',
-    name: 'PACK 装配企业 (PackOrg)',
-    tagline: '负责模组与电池包成组装配、放行申报、装车运维及对外交接',
-    peerPort: 'Peer :19051',
-    accent: '#0F9D8A',
-    badgeBg: 'bg-teal-500/12 text-teal-700 border-teal-500/25',
-  },
-  {
-    mspId: 'LabOrgMSP',
-    shortName: '第三方检测机构',
-    name: '第三方检测机构 (LabOrg)',
-    tagline: '负责独立质检报告签发、健康度监测、风险复核与合规审计',
-    peerPort: 'Peer :21051',
-    accent: '#3185D8',
-    badgeBg: 'bg-sky-500/12 text-sky-700 border-sky-500/25',
-  },
-  {
-    mspId: 'RecycleOrgMSP',
-    shortName: '退役回收企业',
-    name: '退役回收企业 (RecycleOrg)',
-    tagline: '负责退役电池包签收交接、入库接收及报废终态核销',
-    peerPort: 'Peer :23051',
-    accent: '#159B76',
-    badgeBg: 'bg-emerald-500/12 text-emerald-700 border-emerald-500/25',
-  },
-];
-
-export const ROLE_DESCRIPTIONS: Record<string, string> = {
+const ROLE_DESCRIPTIONS: Record<string, string> = {
   manufacturer: '电芯与电池批次建档、24 位编码注册与供货授权',
   assembler: '模组与电池包成组绑定、拆解及谱系维护',
   inspector: '质量检测签发、量测筛查与健康度采集',
@@ -120,36 +81,21 @@ export const ROLE_DESCRIPTIONS: Record<string, string> = {
   viewer: '只读浏览资产档案、谱系图谱与运行态势',
 };
 
-export interface RoleCapabilities {
-  allowedRoutes: RoutePath[];
-  defaultRoute: RoutePath;
-  canCreateBatch: boolean;
-  canRegisterCell: boolean;
-  canRegisterModuleOrPack: boolean;
-  canRegisterAnyAsset: boolean;
-  canAuthorizeAssembly: boolean;
-  canBindAssembly: boolean;
-  canSubmitInspection: boolean;
-  canImportHealth: boolean;
-  canProposeRetest: boolean;
-  canRequestRelease: boolean;
-  canApproveRelease: boolean;
-  canManageTransfers: boolean;
-  canRecordInstallOrFirstUse: boolean;
-  canRecordRetirement: boolean;
-  canRecordRecyclingOrScrap: boolean;
-  canAdvanceAnyLifecycle: boolean;
-  canProposeCorrection: boolean;
-  canApproveCorrection: boolean;
-  canManagePolicies: boolean;
-  canApprovePolicies: boolean;
-  canReadLedgerAudit: boolean;
-}
-
 export function getAllowedRoutes(actor: PublicIdentity | null): RoutePath[] {
-  if (!actor) return ALL_ROUTES.map(r => r.href);
-  const { mspId, role } = actor;
+  if (!actor) return [];
+  const { role } = actor;
 
+  if (actor.workspace === 'management') {
+    if (role === 'admin') return ['/enterprise','/pack-journey','/events','/risk','/audit','/policies','/organizations','/lab','/investigation-audit'];
+    if (role === 'auditor') return ['/policies', '/audit', '/investigation-audit'];
+    return [];
+  }
+  if (actor.taskAsset) {
+    if (role === 'custodian') return ['/transfers', '/identity'];
+    if (role === 'operator') return ['/identity'];
+    return [];
+  }
+  if (actor.name === 'lab-auditor' && role === 'auditor' && actor.mspId === 'LabOrgMSP') return ['/inspections', '/trace', '/identity'];
   switch (role) {
     case 'manufacturer':
       // 电芯/PACK 生产制造员专注「电池数字身份」与「电池谱系追溯」
@@ -157,94 +103,77 @@ export function getAllowedRoutes(actor: PublicIdentity | null): RoutePath[] {
     case 'assembler':
       return ['/trace', '/identity'];
     case 'inspector':
-      return ['/inspections', '/identity', '/risk', '/trace'];
+      return ['/inspections', '/identity', '/trace'];
     case 'release':
-      return ['/approvals', '/risk', '/trace', '/identity'];
+      return ['/approvals', '/trace', '/identity'];
     case 'approver':
-      return ['/approvals', '/risk', '/trace', '/identity'];
+      return ['/approvals'];
     case 'custodian':
       return ['/transfers', '/identity', '/trace'];
     case 'operator':
       return ['/identity', '/trace', '/transfers'];
     case 'recycler':
       return ['/identity', '/transfers', '/trace'];
-    case 'auditor':
-      return ['/', '/audit', '/policies', '/inspections', '/lab', '/trace', '/identity'];
-    case 'admin':
-      return [
-        '/',
-        '/policies',
-        '/organizations',
-        '/audit',
-        '/lab',
-        '/risk',
-        '/identity',
-        '/trace',
-        '/inspections',
-        '/approvals',
-        '/transfers',
-      ];
-    case 'viewer':
-      return mspId === 'LabOrgMSP'
-        ? ['/', '/identity', '/inspections', '/trace', '/audit', '/organizations']
-        : ['/', '/identity', '/trace', '/audit', '/organizations'];
     default:
-      return ['/', '/identity', '/trace'];
+      return [];
   }
 }
 
-export function getDefaultRouteForActor(actor: PublicIdentity | null): RoutePath {
-  const allowed = getAllowedRoutes(actor);
-  return allowed[0] ?? '/';
+export function getDefaultRouteForActor(actor: PublicIdentity | null): RoutePath | '/login' {
+  return getAllowedRoutes(actor)[0] ?? '/login';
 }
 
 export function canAccessRoute(actor: PublicIdentity | null, pathname: string): boolean {
-  if (!actor) return true;
   if (pathname === '/login') return true;
-  const allowed = getAllowedRoutes(actor);
-  return allowed.some(route => (route === '/' ? pathname === '/' : pathname === route || pathname.startsWith(`${route}/`)));
+  return getAllowedRoutes(actor).some(route => pathname === route || pathname.startsWith(`${route}/`));
 }
 
-export function getCapabilities(actor: PublicIdentity | null): RoleCapabilities {
+function protectedAssetReader(actor: PublicIdentity | null, asset: Pick<BatteryAssetView, 'id'>) {
+  return !!actor && actor.workspace === 'business' && (!actor.taskAsset || actor.taskAsset === asset.id) &&
+    ['manufacturer', 'operator', 'custodian', 'inspector', 'auditor'].includes(actor.role);
+}
+
+export function canRequestHealth(actor: PublicIdentity | null, asset: Pick<BatteryAssetView, 'id' | 'holderMSP'>) {
+  return protectedAssetReader(actor, asset) && (actor?.mspId === asset.holderMSP || actor?.mspId === 'LabOrgMSP');
+}
+
+// The asset dossier is the holder view. Report owners retain their separate quality workspace.
+export function canRequestHolderReports(actor: PublicIdentity | null, asset: Pick<BatteryAssetView, 'id' | 'holderMSP'>) {
+  return protectedAssetReader(actor, asset) && actor?.mspId === asset.holderMSP;
+}
+
+export type RoleCapabilities = ReturnType<typeof getCapabilities>;
+
+export function getCapabilities(actor: PublicIdentity | null) {
   const msp = actor?.mspId;
   const role = actor?.role;
-  const allowedRoutes = getAllowedRoutes(actor);
+  const cellManufacturer = msp === 'CellOrgMSP' && role === 'manufacturer';
+  const labInspector = msp === 'LabOrgMSP' && role === 'inspector';
+  const packOperator = msp === 'PackOrgMSP' && role === 'operator';
+  const lifecycleOperator = packOperator || (msp === 'CellOrgMSP' && role === 'operator') ||
+    (msp === 'RecycleOrgMSP' && role === 'recycler');
 
-  const canCreateBatch = msp === 'CellOrgMSP' && role === 'manufacturer';
-  const canRegisterCell = msp === 'CellOrgMSP' && role === 'manufacturer';
-  const canRegisterModuleOrPack = msp === 'PackOrgMSP' && role === 'manufacturer';
-  const canRecordInstallOrFirstUse = msp === 'PackOrgMSP' && role === 'operator';
-  const canRecordRetirement = (msp === 'PackOrgMSP' || msp === 'CellOrgMSP') && role === 'operator';
-  const canRecordRecyclingOrScrap = msp === 'RecycleOrgMSP' && role === 'recycler';
+  // Match ScanService.record / recent. Looking up a code does not require a site observation.
+  const canRecordScans = !!actor && actor.workspace === 'business' && !actor.taskAsset && ['manufacturer', 'assembler', 'inspector', 'custodian', 'operator', 'recycler'].includes(role ?? '');
 
   return {
-    allowedRoutes,
-    defaultRoute: allowedRoutes[0] ?? '/',
-    canCreateBatch,
-    canRegisterCell,
-    canRegisterModuleOrPack,
-    canRegisterAnyAsset: canRegisterCell || canRegisterModuleOrPack,
-    canAuthorizeAssembly: msp === 'CellOrgMSP' && role === 'manufacturer',
+    canCreateBatch: cellManufacturer,
+    canRegisterAnyAsset: cellManufacturer || (msp === 'PackOrgMSP' && role === 'manufacturer'),
+    canAuthorizeAssembly: cellManufacturer,
     canBindAssembly: msp === 'PackOrgMSP' && role === 'assembler',
-    canSubmitInspection: msp === 'LabOrgMSP' && role === 'inspector',
-    canImportHealth: msp === 'LabOrgMSP' && role === 'inspector',
-    canProposeRetest: msp === 'LabOrgMSP' && role === 'auditor',
-    canRequestRelease: msp === 'PackOrgMSP' && role === 'release',
-    canApproveRelease: role === 'approver',
-    canManageTransfers: role === 'custodian',
-    canRecordInstallOrFirstUse,
-    canRecordRetirement,
-    canRecordRecyclingOrScrap,
-    canAdvanceAnyLifecycle: canRecordInstallOrFirstUse || canRecordRetirement || canRecordRecyclingOrScrap,
-    canProposeCorrection: canRecordRetirement || canRecordRecyclingOrScrap,
-    canApproveCorrection: role === 'auditor',
-    canManagePolicies: role === 'admin',
-    canApprovePolicies: role === 'auditor',
-    canReadLedgerAudit: role === 'auditor',
+    canSubmitInspection: labInspector,
+    canImportHealth: labInspector,
+    canProposeRetest: actor?.workspace === 'business' && msp === 'LabOrgMSP' && role === 'auditor',
+    canReadScans: canRecordScans || (actor?.workspace === 'business' && !actor.taskAsset && role === 'auditor'),
+    canRecordScans,
+    canAdvanceAnyLifecycle: lifecycleOperator,
+    canProposeCorrection: lifecycleOperator,
+    canApprovePolicies: role === 'auditor' && actor?.workspace === 'management',
   };
 }
 
 export function getRoleSummaryForIdentity(identity: PublicIdentity): string {
+  if (identity.workspace === 'management' && identity.role === 'auditor') return '独立会签策略、审核日期更正并核对本企业审计记录';
   if (identity.mspId === 'CellOrgMSP' && identity.role === 'manufacturer') {
     return '电芯批次建档、24 位国标码注册与供货授权';
   }
@@ -254,5 +183,6 @@ export function getRoleSummaryForIdentity(identity: PublicIdentity): string {
   if (identity.mspId === 'RecycleOrgMSP' && identity.role === 'custodian') {
     return '签收退役电池包交接凭证并完成接收移交';
   }
+  if (identity.name === 'lab-auditor' && identity.workspace !== 'management') return '提出独立复检，核对质检证据及批次影响';
   return ROLE_DESCRIPTIONS[identity.role] ?? '企业工作台岗位身份';
 }

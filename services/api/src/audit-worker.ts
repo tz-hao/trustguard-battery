@@ -4,7 +4,7 @@ import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {Database} from './database.js';
 import {FabricService} from './gateway.js';
-import {TransactionService} from './transactions.js';
+import {safeErrorCode,TransactionService} from './transactions.js';
 import {loadFabricConfiguration,requiredEnv,canonicalJson,sha256} from './config.js';
 import {auditSigner} from './audit-identity.js';
 
@@ -58,12 +58,24 @@ async function main(){
       const command={requestId:id,action:'AnchorAudit',data:{id,digest,count:rows.length}};
       const previous=await transactions.replay(actor,command);
       let result=previous?await transactions.status(actor,id):await transactions.execute(actor,command);
-      if(result.completed){
-        if (independentMSP !== undefined) {
-          const proof = await fabric.query<{id:string;digest:string;count:number;actorMSP:string;txId:string}>(identity, 'auditAnchor', id);
-          if (proof.id !== id || proof.digest !== digest || proof.count !== rows.length ||
-            proof.actorMSP !== identity.mspId || proof.txId !== result.txId) throw new Error('AUDIT_ANCHOR_MISMATCH');
+      // A dependency error marked rejected occurs before submission. Preserve the
+      // original receipt and reconcile the same retry after a restart or race.
+      if (previous && result.stage==='rejected' && result.errorCode==='DEPENDENCY_UNAVAILABLE') {
+        const retry={...command,requestId:id+'-retry'};
+        const priorRetry=await transactions.replay(actor,retry);
+        if (priorRetry) {
+          result=await transactions.status(actor,retry.requestId);
+        } else if (process.env.TRUSTGUARD_AUDIT_RETRY_BATCH===id) {
+          let absent=false;
+          try { await fabric.query(identity,'auditAnchor',id); }
+          catch (error) { if (safeErrorCode(error)!=='NOT_FOUND') throw error; absent=true; }
+          if (absent) result=await transactions.execute(actor,retry);
         }
+      }
+      if(result.completed){
+        const proof = await fabric.query<{id:string;digest:string;count:number;actorMSP:string;txId:string}>(identity, 'auditAnchor', id);
+        if (proof.id !== id || proof.digest !== digest || proof.count !== rows.length ||
+          proof.actorMSP !== identity.mspId || proof.txId !== result.txId) throw new Error('AUDIT_ANCHOR_MISMATCH');
         const client=await database.pool.connect();
         try{await client.query('BEGIN');
           await client.query('UPDATE audit_batches SET tx_id=$2 WHERE id=$1',[id,result.txId]);

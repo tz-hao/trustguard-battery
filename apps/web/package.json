@@ -13,6 +13,7 @@
     "start": "next start -H 127.0.0.1 -p 3100"
   },
   "dependencies": {
+    "@noble/hashes": "2.4.0",
     "@tailwindcss/postcss": "^4.3.5",
     "jsqr": "1.4.0",
     "lucide-react": "^1.73.0",

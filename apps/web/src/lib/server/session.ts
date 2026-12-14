@@ -1,14 +1,57 @@
+import type { PublicIdentity } from '../types';
+import { workspaceRoster } from '../permissions';
+import { createHash } from 'node:crypto';
 import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
-import { getPublicIdentity, resolveActorName, type ApiResponse } from './api-client';
+import path from 'node:path';
+import { callBackendApi, getRuntimeDir, listPublicIdentities, type ApiResponse } from './api-client';
+import { reviewerEnabled } from './management-login';
+import { DemoSessions, SESSION_COOKIE } from './demo-sessions';
 
-export const ACTOR_COOKIE = 'tg_actor';
-export const LOGIN_GATE_COOKIE = 'tg_login_gate';
+let sessions: DemoSessions | undefined;
+export function sessionStore() {
+  return sessions ??= new DemoSessions(path.join(getRuntimeDir(), 'demo-sessions.sqlite'));
+}
+
+export function sessionIdentity(token?: string) {
+  if (!token) return undefined;
+  const session = sessionStore().read(token);
+  if (!session || session.taskAsset?.startsWith('@lab:')) return undefined;
+  const identities = listPublicIdentities();
+  const task = session.taskAsset && identities.find(i=>i.name===session.actor && i.mspId===session.organization);
+  if (task && session.workspace === 'business') return {...task, workspace: session.workspace, taskAsset: session.taskAsset!};
+  const currentRole=identities.find(i=>i.name===session.actor && i.mspId===session.organization)?.role;
+  const identity=workspaceRoster(identities, session.workspace, session.organization,currentRole).find(i=>i.name===session.actor);
+  if (identity?.workspace === 'management' && identity.role === 'auditor' && !reviewerEnabled(identity.mspId)) return undefined;
+  return identity;
+}
+
+// A tab may return to the same role after logging in again. This is a
+// namespace for public references, never a grant or a session identifier.
+export function receiptScope(actor: PublicIdentity) {
+  return createHash('sha256').update(JSON.stringify([
+    actor.mspId, actor.name, actor.role, actor.fingerprintPrefix, actor.workspace, actor.taskAsset,
+  ])).digest('hex');
+}
 
 export async function getSessionActor() {
   const cookieStore = await cookies();
-  const name = resolveActorName(cookieStore.get(ACTOR_COOKIE)?.value);
-  return { name, identity: getPublicIdentity(name) };
+  const identity = sessionIdentity(cookieStore.get(SESSION_COOKIE)?.value);
+  if (!identity) throw new Error('SESSION_REQUIRED');
+  return { name: identity.name, identity };
+}
+
+// Resolve the original request cookie again at each mTLS boundary. This also
+// protects later steps in a multi-request operation after a switch or logout.
+export async function callSessionApi<T = unknown>(
+  actorName: string, method: 'GET' | 'POST', route: string, body?: unknown,
+): Promise<ApiResponse<T>> {
+  const token = (await cookies()).get(SESSION_COOKIE)?.value;
+  const current = () => sessionIdentity(token)?.name === actorName;
+  if (!current()) throw new Error('SESSION_CHANGED');
+  const result = await callBackendApi<T>(actorName, method, route, body, createHash('sha256').update(token!).digest('hex'));
+  if (!current()) throw new Error('SESSION_CHANGED');
+  return result;
 }
 
 export function jsonRelay<T>(res: ApiResponse<T>) {

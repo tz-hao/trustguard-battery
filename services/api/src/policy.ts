@@ -32,7 +32,7 @@ function resolveGo(root:string):string{
 export class PolicyService {
   private running=false;
   constructor(private readonly db:Database,private readonly fabric:FabricService){}
-  private async ruleProof(actor:AuthenticatedActor, prepareTests=false){
+  async ruleProof(actor:AuthenticatedActor, prepareTests=false){
     const root=path.resolve(import.meta.dirname,'../../..'),definition=await this.fabric.definition(actor.identity);
     const checked=await execute(resolvePython(root),[path.join(root,'infrastructure/scripts/verify_rule_source.py'),'--version',definition.version,'--sequence',definition.sequence,
       prepareTests?'--prepare-tests':'--package-proof'],{timeout:30000,maxBuffer:65536});
@@ -87,6 +87,35 @@ export class PolicyService {
         [input.id,actor.actorHash,policyHash,active.version,testsHash,passed,JSON.stringify(report),signature]);
       return {report,testsHash,signature};
     }finally{this.running=false;}
+  }
+  async runLabAdmission(actor:AuthenticatedActor,id:string) {
+    if(actor.taskAsset!=='@lab:fixture:a6' || actor.identity.name!=='cell-admin')
+      throw new HttpException({code:'FORBIDDEN'},403);
+    const current=()=>this.fabric.query<Record<string,unknown>&{version:number;requiredOrgs:string[]}>(actor.identity,'policy');
+    const before=await current();
+    if(new Set(before.requiredOrgs).size<3) throw new HttpException({code:'LAB_SAMPLE_UNAVAILABLE'},409);
+    const input={id,policy:{...before,version:before.version+1,requiredOrgs:['PackOrgMSP']}};
+    const preview=await this.preview(actor,input);
+    const report=preview.report;
+    const publicKey=createPublicKey(await readFile(path.join(path.dirname(requiredEnv('TRUSTGUARD_AUDIT_KEY_FILE')),'audit-signing.pub')));
+    if(report.id!==id || report.ruleProof?.verified!==true || report.baseVersion!==before.version || report.candidateVersion!==before.version+1 ||
+       report.passed!==false || !report.tests?.some((t:{name:string;result:string})=>t.name==='TestPolicyCannotWeakenSecurityAndRequiresEveryOrganization' && t.result==='fail') ||
+       sha256(canonicalJson(report))!==preview.testsHash || !verify(null,Buffer.from(preview.testsHash,'hex'),publicKey,Buffer.from(preview.signature,'base64')))
+      throw new HttpException({code:'LAB_PREVIEW_NOT_VERIFIED'},409);
+    let denied=false;
+    try { await this.requirePassed(actor,{...input,testsHash:preview.testsHash}); }
+    catch(e){
+      if(!(e instanceof HttpException) || e.getStatus()!==409 || (e.getResponse() as {code?:string}).code!=='POLICY_PREVIEW_REQUIRED') throw e;
+      denied=true;
+    }
+    const after=await current();
+    const beforeDigest=sha256(canonicalJson(before)),afterDigest=sha256(canonicalJson(after));
+    const persisted=await this.db.pool.query('SELECT passed,tests_hash,created_at FROM policy_previews WHERE id=$1 AND actor_hash=$2',[id,actor.actorHash]);
+    if(!denied || beforeDigest!==afterDigest || !persisted.rows.length || persisted.rows[0].passed!==false || persisted.rows[0].tests_hash!==preview.testsHash)
+      throw new HttpException({code:'LAB_EXPECTED_REJECTION_MISSING'},409);
+    return {beforeDigest,afterDigest,code:'POLICY_PREVIEW_REQUIRED',layer:'策略候选准入',reference:id,status:409,
+      method:'fresh-preview',observedAt:persisted.rows[0].created_at,testsHash:preview.testsHash,caseCount:report.tests.length,
+      observation:'新预演的防弱化用例失败，签名已验；使用同一预演编号和摘要调用正式候选准入，生效策略前后相同。'};
   }
   async requirePassed(actor:AuthenticatedActor,data:Record<string,unknown>){
     if(!['admin','auditor'].includes(actor.identity.role))throw new HttpException({code:'FORBIDDEN'},403);

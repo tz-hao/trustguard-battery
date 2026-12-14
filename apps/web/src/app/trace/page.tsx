@@ -1,6 +1,7 @@
 'use client';
 
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import './trace.css';
 import { useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import {
@@ -16,6 +17,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useIdentity } from '@/components/IdentityProvider';
+import { useOverview } from '@/lib/use-overview';
 import {
   EmptyState,
   HashChip,
@@ -23,10 +25,10 @@ import {
   PageBanner,
   QualityBadge,
   SectionHeader,
-  TxResultBanner,
-  type CommandResultState,
 } from '@/components/Badges';
-import { SlideDrawer } from '@/components/Visuals';
+import { AssemblyWorkbench, type AssemblyReceipt } from '@/components/AssemblyWorkbench';
+import { BatchInvestigation } from '@/components/BatchInvestigation';
+import { PagedRecords, SlideDrawer } from '@/components/Visuals';
 import { CHEMISTRY_LABELS, type BatteryAssetView } from '@/lib/types';
 
 interface BatchSummary {
@@ -59,7 +61,7 @@ interface TraceResponse {
   trace?: {
     batchId: string;
     current: { packIds: string[]; paths: TracePath[] };
-    historical: { packIds: string[]; paths: TracePath[] };
+    historical: { packIds: string[]; paths: TracePath[]; uncertainPaths?: TracePath[] };
     packs: BatteryAssetView[];
     source: string;
     indexedBlock: string | null;
@@ -100,152 +102,90 @@ function qualityStyle(q?: string) {
 
 function TraceContent() {
   const searchParams = useSearchParams();
-  const { actor, capabilities, roleScoped, loading: identityLoading, switching, switchActor } = useIdentity();
+  const { actor, capabilities, switching } = useIdentity();
   const qBatch = searchParams.get('batchId') ?? '';
   const qAsset = searchParams.get('assetId') ?? '';
   const qCell = searchParams.get('cellId') ?? '';
   const qView = searchParams.get('view') ?? '';
 
-  const [batches, setBatches] = useState<BatchSummary[]>([]);
-  const [packs, setPacks] = useState<BatteryAssetView[]>([]);
-  const [modulesAll, setModulesAll] = useState<BatteryAssetView[]>([]);
-  const [cellsAll, setCellsAll] = useState<BatteryAssetView[]>([]);
-  const [traceMode, setTraceMode] = useState<'batch' | 'forward' | 'reverse' | 'history'>('batch');
-  const [selectedBatch, setSelectedBatch] = useState(qBatch);
-  const [selectedAsset, setSelectedAsset] = useState(qAsset);
-  const [data, setData] = useState<TraceResponse | null>(null);
+  const batchCatalog = useOverview<{ batches: BatchSummary[] }>('/api/bff/batches', actor?.name);
+  const assetCatalog = useOverview<{ assets: BatteryAssetView[] }>('/api/bff/assets', actor?.name);
+  const batches = batchCatalog.data?.batches ?? [];
+  const packs = assetCatalog.data?.assets.filter(a => a.type === 'PACK') ?? [];
+  const cellsAll = assetCatalog.data?.assets.filter(a => a.type === 'CELL') ?? [];
+  const failedCatalogs = [
+    batchCatalog.error !== null && '批次',
+    assetCatalog.error !== null && '电芯和电池包',
+  ].filter(Boolean).join('、');
+  const selectedAsset = qCell || (!qBatch ? qAsset : '');
+  const selectedBatch = selectedAsset ? '' : qBatch || batches[0]?.id || '';
+  const traceMode = selectedAsset
+    ? (qCell || qView === 'forward' ? 'forward' : 'reverse')
+    : (qView === 'history' ? 'history' : 'batch');
+  const query = selectedAsset ? `assetId=${encodeURIComponent(selectedAsset)}&view=${traceMode}`
+    : selectedBatch ? `batchId=${encodeURIComponent(selectedBatch)}` : '';
+  const [revision, setRevision] = useState(0);
+  const [response, setResponse] = useState<{query: string; revision: number; data: TraceResponse | null} | null>(null);
+  const current = response?.query === query && response.revision === revision ? response : null;
+  const loading = Boolean(query && !current);
+  const data = current?.data ?? null;
+  const traceError = current && !data;
+  const waiting = loading || (!query && batchCatalog.loading);
   const [drawerNode, setDrawerNode] = useState<GraphNode | null>(null);
-  const [loading, setLoading] = useState(false);
 
   // Assembly Authorization & Binding Drawer State
   const [assemblyOpen, setAssemblyOpen] = useState(false);
-  const [authChildId, setAuthChildId] = useState('');
-  const [authParentId, setAuthParentId] = useState('');
-  const [bindParentId, setBindParentId] = useState('');
-  const [bindChildrenText, setBindChildrenText] = useState('');
-  const [assemblyBusy, setAssemblyBusy] = useState(false);
-  const [assemblyBanner, setAssemblyBanner] = useState<CommandResultState | null>(null);
-
+  const [assemblyReceipts, setAssemblyReceipts] = useState<AssemblyReceipt[]>([]);
   // Interactive pan, zoom & per-node drag offsets
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [showHistorical, setShowHistorical] = useState(true);
   const [nodeOffsets, setNodeOffsets] = useState<Record<string, { dx: number; dy: number }>>({});
 
+  const canvas = useRef<HTMLDivElement>(null);
   const canvasDrag = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
-  const nodeDrag = useRef<{ id: string; startX: number; startY: number; origDx: number; origDy: number; moved: boolean } | null>(null);
+  const nodeDrag = useRef<{ id: string; startX: number; startY: number; origDx: number; origDy: number } | null>(null);
 
-  const querySequence = useRef(0);
-  const [traceError, setTraceError] = useState('');
+  const suppressNodeClick = useRef(false);
   const resetLayout = useCallback(() => {
     setZoom(1);
+    canvas.current?.scrollTo({left:0, top:0});
     setPan({ x: 0, y: 0 });
     setNodeOffsets({});
   }, []);
 
-  const runBatchTrace = useCallback(
-    async (batchId: string, mode: 'batch' | 'history' = 'batch', syncUrl = true) => {
-      if (!batchId) return;
-      if (syncUrl && typeof window !== 'undefined') {
-        const nextUrl = `/trace?batchId=${encodeURIComponent(batchId)}${mode === 'history' ? '&view=history' : ''}`;
-        window.history.replaceState(null, '', nextUrl);
-      }
-      setTraceMode(mode);
-      if (mode === 'history') setShowHistorical(true);
-      setSelectedBatch(batchId);
-      setSelectedAsset('');
-      setDrawerNode(null);
-      resetLayout();
-      const seq = ++querySequence.current;
-      setTraceError('');
-      setData(null);
-      setLoading(true);
-      try {
-        const res = await fetch(`/api/bff/trace?batchId=${encodeURIComponent(batchId)}`, { cache: 'no-store' });
-        if (!res.ok) throw new Error();
-        const next = await res.json() as TraceResponse;
-        if (seq === querySequence.current) setData(next);
-      } catch {
-        if (seq === querySequence.current) setTraceError('谱系读取失败，请重新选择查询。');
-      } finally {
-        if (seq === querySequence.current) setLoading(false);
-      }
-    },
-    [resetLayout],
-  );
-
-  const runAssetTrace = useCallback(
-    async (assetId: string, mode: 'forward' | 'reverse' = 'reverse', syncUrl = true) => {
-      if (!assetId) return;
-      if (syncUrl && typeof window !== 'undefined') {
-        const nextUrl =
-          mode === 'forward'
-            ? `/trace?cellId=${encodeURIComponent(assetId)}`
-            : `/trace?assetId=${encodeURIComponent(assetId)}&view=reverse`;
-        window.history.replaceState(null, '', nextUrl);
-      }
-      setTraceMode(mode);
-      setSelectedAsset(assetId);
-      setSelectedBatch('');
-      setDrawerNode(null);
-      resetLayout();
-      const seq = ++querySequence.current;
-      setTraceError('');
-      setData(null);
-      setLoading(true);
-      try {
-        const res = await fetch(`/api/bff/trace?assetId=${encodeURIComponent(assetId)}&view=${mode}`, { cache: 'no-store' });
-        if (!res.ok) throw new Error();
-        const next = await res.json() as TraceResponse;
-        if (seq === querySequence.current) setData(next);
-      } catch {
-        if (seq === querySequence.current) setTraceError('谱系读取失败，请重新选择查询。');
-      } finally {
-        if (seq === querySequence.current) setLoading(false);
-      }
-    },
-    [resetLayout],
-  );
-
-  useEffect(() => {
-    void (async () => {
-      const [bRes, aRes] = await Promise.all([
-        fetch('/api/bff/batches', { cache: 'no-store' }),
-        fetch('/api/bff/assets', { cache: 'no-store' }),
-      ]);
-      const bJson = bRes.ok ? ((await bRes.json()) as { batches: BatchSummary[] }) : { batches: [] };
-      const aJson = aRes.ok ? ((await aRes.json()) as { assets: BatteryAssetView[] }) : { assets: [] };
-      setBatches(bJson.batches);
-      const all = aJson.assets;
-      const pk = all.filter(a => a.type === 'PACK');
-      const md = all.filter(a => a.type === 'MODULE');
-      const cl = all.filter(a => a.type === 'CELL');
-      setPacks(pk);
-      setModulesAll(md);
-      setCellsAll(cl);
-      const preferredCell = cl.find(c => c.state === 'REGISTERED' && !c.parentId && c.holderMSP === 'CellOrgMSP') ?? cl[0];
-      const preferredMod = md.find(m => m.state === 'REGISTERED') ?? md[0];
-      const preferredParent = [...md, ...pk].find(p => p.holderMSP === 'PackOrgMSP' && ['REGISTERED', 'ASSEMBLED'].includes(p.state)) ?? md[0] ?? pk[0];
-      if (preferredCell) setAuthChildId(prev => prev || preferredCell.id);
-      if (preferredMod) setAuthParentId(prev => prev || preferredMod.id);
-      if (preferredParent) setBindParentId(prev => prev || preferredParent.id);
-
-      if (qCell) {
-        void runAssetTrace(qCell, 'forward', false);
-      } else if (qBatch) {
-        void runBatchTrace(qBatch, qView === 'history' ? 'history' : 'batch', false);
-      } else if (qAsset) {
-        void runAssetTrace(qAsset, qView === 'forward' ? 'forward' : 'reverse', false);
-      } else if (bJson.batches.length > 0) {
-        const preferred = bJson.batches.find(b => b.id.includes('live')) ?? bJson.batches[0];
-        void runBatchTrace(preferred.id, 'batch', false);
-      }
-    })();
-  }, [qCell, qBatch, qAsset, qView, runBatchTrace, runAssetTrace]);
-
-  function chooseCell(id: string) {
-    void runAssetTrace(id, 'forward', true);
+  function selectTrace(id: string, mode: 'batch' | 'history' | 'reverse' | 'forward') {
+    if (!id) return;
+    const encoded = encodeURIComponent(id);
+    const params = mode === 'forward' ? `cellId=${encoded}`
+      : mode === 'reverse' ? `assetId=${encoded}&view=reverse`
+      : `batchId=${encoded}${mode === 'history' ? '&view=history' : ''}`;
+    if (mode === 'history') setShowHistorical(true);
+    setDrawerNode(null);
+    resetLayout();
+    if ((selectedBatch === id && (mode === 'history' || mode === 'batch')) ||
+        (selectedAsset === id && mode === traceMode)) {
+      setRevision(n => n + 1);
+    }
+    window.history.replaceState(null, '', `/trace?${params}`);
   }
+
+  // The address bar is the only source of trace requests, including deep links and browser navigation.
+  useEffect(() => {
+    if (!query) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    fetch(`/api/bff/trace?${query}`, { cache: 'no-store', signal })
+      .then(async res => {
+        if (!res.ok) throw new Error('TRACE_UNAVAILABLE');
+        const data = await res.json() as TraceResponse;
+        if (!signal.aborted) setResponse({ query, revision, data });
+      })
+      .catch(() => {
+        if (!signal.aborted) setResponse({ query, revision, data: null });
+      });
+    return () => controller.abort();
+  }, [query, revision]);
 
   // Build full lineage graph columns: Material/Batch -> Cell -> Module -> PACK -> Use/Scrap Stage
   const graph: {
@@ -254,11 +194,12 @@ function TraceContent() {
   } | null = (() => {
     if (!data) return null;
     if (data.mode === 'batch' && data.trace) {
-      const lots = data.batchMeta?.materialLotIds ?? [];
       const cells = data.batchMeta?.cells ?? [];
-      const mods = data.modules ?? [];
-      const packList = data.trace.packs ?? [];
-      const paths = data.trace.historical.paths.filter(p => (showHistorical ? true : !p.historical));
+      const paths = showHistorical ? data.trace.historical.paths : data.trace.current.paths;
+      const visibleModules = new Set([...paths.map(p => p.moduleId), ...cells.flatMap(c => c.parentId ? [c.parentId] : [])]);
+      const visiblePacks = new Set(paths.map(p => p.packId));
+      const mods = (data.modules ?? []).filter(m => visibleModules.has(m.id));
+      const packList = (data.trace.packs ?? []).filter(p => visiblePacks.has(p.id));
       const lifecycleNodes: GraphNode[] = packList
         .filter(p => ['IN_USE', 'RETIRED', 'RECEIVED_FOR_RECYCLING', 'PROCESSED'].includes(p.state))
         .map(p => ({
@@ -266,14 +207,12 @@ function TraceContent() {
           label: p.scrapped ? '已报废确认' : p.state === 'IN_USE' ? '整车使用中' : '退役/回收',
           type: 'LIFECYCLE',
           state: p.state,
-          quality: p.scrapped ? 'QC_REJECTED' : 'QC_PASSED',
+            quality: p.quality,
         }));
 
       return {
         cols: [
-          lots.length
-            ? lots.map(id => ({ id, label: id, type: 'MATERIAL' as const, quality: 'QC_PASSED' }))
-            : [{ id: data.trace.batchId, label: data.trace.batchId, type: 'BATCH' as const, quality: 'QC_PASSED' }],
+          [{ id: data.trace.batchId, label: data.trace.batchId, type: 'BATCH' as const }],
           cells.map(c => ({
             id: c.id,
             label: c.id,
@@ -304,9 +243,13 @@ function TraceContent() {
           lifecycleNodes,
         ],
         edges: [
-          ...cells.map(c => ({ from: lots[0] ?? data.trace!.batchId, to: c.id, historical: false })),
-          ...paths.map(p => ({ from: p.cellId, to: p.moduleId, historical: p.historical })),
-          ...paths.map(p => ({ from: p.moduleId, to: p.packId, historical: p.historical })),
+          ...cells.map(c => ({ from: data.trace!.batchId, to: c.id, historical: false })),
+          ...cells.flatMap(c => c.parentId ? [{ from: c.id, to: c.parentId, historical: false }] : []),
+          ...paths.filter(p => !cells.some(c => c.id === p.cellId && c.parentId === p.moduleId))
+            .map(p => ({ from: p.cellId, to: p.moduleId, historical: p.historical })),
+          ...mods.flatMap(m => m.parentId && visiblePacks.has(m.parentId) ? [{ from: m.id, to: m.parentId, historical: false }] : []),
+          ...paths.filter(p => !mods.some(m => m.id === p.moduleId && m.parentId === p.packId))
+            .map(p => ({ from: p.moduleId, to: p.packId, historical: p.historical })),
           ...lifecycleNodes.map(ln => ({ from: ln.id.replace('stage-', ''), to: ln.id, historical: false })),
         ],
       };
@@ -325,12 +268,12 @@ function TraceContent() {
           label: p.scrapped ? '已报废确认' : p.state === 'IN_USE' ? '整车使用中' : '退役/回收',
           type: 'LIFECYCLE',
           state: p.state,
-          quality: p.scrapped ? 'QC_REJECTED' : 'QC_PASSED',
+          quality: p.quality,
         }));
 
       return {
         cols: [
-          batchNodes.map(id => ({ id, label: id, type: 'BATCH' as const, quality: 'QC_PASSED' })),
+          batchNodes.map(id => ({ id, label: id, type: 'BATCH' as const })),
           cells.map(c => ({
             id: c.id,
             label: c.id,
@@ -371,23 +314,35 @@ function TraceContent() {
     return null;
   })();
 
-  const activeCols = graph ? graph.cols.filter(c => c.length > 0) : [];
-  const maxRows = activeCols.length ? Math.max(...activeCols.map(c => c.length)) : 1;
-  const canvasHeight = Math.max(360, 80 + maxRows * 96);
-  const svgWidth = Math.max(980, activeCols.length * 235);
-
+  const columnTitles = ['原料 / 批次', '电芯单体', '模组', '电池包', '在用 / 退役 / 回收'];
+  const columns = (graph?.cols ?? []).map((items, i) => ({ items, title: columnTitles[i] }))
+    .filter(({items}) => items.length > 0);
+  const maxRows = Math.max(1, ...columns.map(({items}) => items.length));
+  const canvasHeight = 56 + maxRows * 96;
+  const svgWidth = Math.max(1, columns.length) * 242;
   const basePos = new Map<string, { x: number; y: number }>();
-  if (graph) {
-    const colXs = [120, 345, 570, 795, 1005];
-    graph.cols.forEach((items, cIdx) => {
-      const span = canvasHeight - 70;
-      const step = span / Math.max(1, items.length + 1);
-      items.forEach((item, rIdx) => {
-        const off = nodeOffsets[item.id] ?? { dx: 0, dy: 0 };
-        basePos.set(item.id, { x: colXs[cIdx] + off.dx, y: 45 + step * (rIdx + 1) + off.dy });
-      });
+  const columnX = (index: number) => 121 + 242 * index;
+  columns.forEach(({items}, cIdx) => {
+    const step = (canvasHeight - 56) / items.length;
+    items.forEach((item, rIdx) => {
+      const off = nodeOffsets[item.id] ?? { dx: 0, dy: 0 };
+      basePos.set(item.id, { x: columnX(cIdx) + off.dx, y: 44 + step * (rIdx + .5) + off.dy });
     });
-  }
+  });
+
+  // Keep ordinary wheel gestures available for the page and tall graphs.
+  const hasGraph = Boolean(graph);
+  useEffect(() => {
+    const el = canvas.current;
+    if (!el) return;
+    function wheel(event: WheelEvent) {
+      if (!event.altKey || !event.deltaY) return;
+      event.preventDefault();
+      setZoom(z => Math.min(2.2, Math.max(.55, Number((z + (event.deltaY < 0 ? .1 : -.1)).toFixed(2)))));
+    }
+    el.addEventListener('wheel', wheel, {passive:false});
+    return () => el.removeEventListener('wheel', wheel);
+  }, [hasGraph]);
 
   // Highlight connected edges when a node is selected
   const connectedIds = new Set<string>();
@@ -401,217 +356,130 @@ function TraceContent() {
     }
   }
 
-  async function submitAssemblyAuth(e: React.FormEvent) {
-    e.preventDefault();
-    if (!authChildId || !authParentId || assemblyBusy || identityLoading || switching) return;
-    setAssemblyBusy(true);
-    setAssemblyBanner(null);
-    try {
-      const res = await fetch('/api/bff/commands/assembly-authorizations', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          data: { childId: authChildId, parentId: authParentId },
-          autoHashes: { evidenceHash: `auth:${authChildId}:${authParentId}:${Date.now()}` },
-        }),
-      });
-      const json = await res.json();
-      const errCode = json.errorCode ?? json.code ?? 'REJECTED';
-      setAssemblyBanner(
-        json.completed
-          ? {
-              ok: true,
-              title: `已授权供货装配：${authChildId} → ${authParentId}`,
-              requestId: json.requestId,
-              txId: json.txId,
-              stage: json.stage,
-              blockNumber: json.blockNumber,
-            }
-          : {
-              ok: false,
-              title:
-                errCode === 'FORBIDDEN'
-                  ? `权限不足：供货授权需 cell-manufacturer（当前 ${actor?.name ?? '—'}）`
-                  : errCode === 'INVALID_SUPPLY'
-                    ? `供货授权条件不满足：电芯 ${authChildId} 须为未装配 (REGISTERED) 且目标模组 ${authParentId} 须为未装配 (REGISTERED)`
-                    : `供货装配授权未通过（当前 ${actor?.name ?? '—'}）`,
-              requestId: json.requestId,
-              stage: json.stage,
-              errorCode: errCode,
-            },
-      );
-    } finally {
-      setAssemblyBusy(false);
-    }
-  }
-
-  async function submitAssemblyBind(e: React.FormEvent) {
-    e.preventDefault();
-    if (!bindParentId || assemblyBusy || identityLoading || switching) return;
-    const parent = [...modulesAll, ...packs].find(a => a.id === bindParentId);
-    const children = bindChildrenText
-      .split(',')
-      .map(s => s.trim())
-      .filter(Boolean);
-    setAssemblyBusy(true);
-    setAssemblyBanner(null);
-    try {
-      const res = await fetch('/api/bff/commands/assembly', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          data: {
-            parentId: bindParentId,
-            children,
-            revision: (parent?.assemblyVersion ?? 0) + 1,
-          },
-          autoHashes: { evidenceHash: `bind:${bindParentId}:${children.join(',')}:${Date.now()}` },
-        }),
-      });
-      const json = await res.json();
-      if (json.completed) {
-        setAssemblyBanner({
-          ok: true,
-          title: children.length ? `装配绑定已上链 (rev ${(parent?.assemblyVersion ?? 0) + 1})` : `完整拆解已上链确认`,
-          requestId: json.requestId,
-          txId: json.txId,
-          stage: json.stage,
-          blockNumber: json.blockNumber,
-        });
-        const aRes = await fetch('/api/bff/assets', { cache: 'no-store' });
-        if (aRes.ok) {
-          const aJson = (await aRes.json()) as { assets: BatteryAssetView[] };
-          setPacks(aJson.assets.filter(a => a.type === 'PACK'));
-          setModulesAll(aJson.assets.filter(a => a.type === 'MODULE'));
-          setCellsAll(aJson.assets.filter(a => a.type === 'CELL'));
-        }
-        if (selectedBatch) void runBatchTrace(selectedBatch, 'batch');
-      } else {
-        const errCode = json.errorCode ?? json.code ?? 'REJECTED';
-        setAssemblyBanner({
-          ok: false,
-          title:
-            errCode === 'FORBIDDEN'
-              ? `权限不足：装配绑定需 pack-assembler（当前 ${actor?.name ?? '—'}）`
-              : errCode === 'INVALID_ASSEMBLY'
-                ? `装配规则校验未通过：${bindParentId} 当前状态 (${parent?.state ?? '—'}) 或子组件条件不支持此操作`
-                : `装配绑定被拒绝（当前 ${actor?.name ?? '—'}）`,
-          requestId: json.requestId,
-          stage: json.stage,
-          errorCode: errCode,
-        });
-      }
-    } finally {
-      setAssemblyBusy(false);
-    }
-  }
-
-  const showAssemblyButton = !roleScoped || capabilities.canAuthorizeAssembly || capabilities.canBindAssembly;
-  const selectedAuthCell = cellsAll.find(c => c.id === authChildId);
-  const selectedAuthModule = modulesAll.find(m => m.id === authParentId);
-  const selectedBindParent = [...modulesAll, ...packs].find(p => p.id === bindParentId);
-  const authCellEligible = Boolean(
-    selectedAuthCell && selectedAuthCell.state === 'REGISTERED' && !selectedAuthCell.parentId && selectedAuthCell.holderMSP === 'CellOrgMSP',
-  );
-  const authModEligible = Boolean(selectedAuthModule && selectedAuthModule.state === 'REGISTERED');
-  const bindParentEditable = Boolean(
-    selectedBindParent && selectedBindParent.holderMSP === 'PackOrgMSP' && ['REGISTERED', 'ASSEMBLED'].includes(selectedBindParent.state),
-  );
-  const candidateChildrenForBind = selectedBindParent
-    ? selectedBindParent.type === 'MODULE'
-      ? cellsAll.filter(c => !c.parentId && c.state === 'REGISTERED' && c.chemistry === selectedBindParent.chemistry)
-      : modulesAll.filter(m => !m.parentId && ['REGISTERED', 'ASSEMBLED'].includes(m.state) && m.chemistry === selectedBindParent.chemistry)
-    : [];
+  const showAssemblyButton = capabilities.canAuthorizeAssembly || capabilities.canBindAssembly;
+  const batchTrace = data?.trace;
+  const currentPacks = new Set(batchTrace?.current.packIds ?? []);
+  const formerPacks = batchTrace?.historical.packIds.filter(id => !currentPacks.has(id)) ?? [];
+  const visiblePaths = (showHistorical ? batchTrace?.historical : batchTrace?.current)?.paths ?? [];
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <PageBanner
-        title="动力电池全链条谱系追溯中心"
-        right={
-          <div className="flex flex-wrap items-center gap-2">
-            {showAssemblyButton && (
-              <button
-                type="button"
-                onClick={() => setAssemblyOpen(true)}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-500"
-              >
-                <Wrench className="h-3.5 w-3.5" />
-                装配授权与绑定管理
-              </button>
-            )}
-          </div>
+        title="电池谱系追溯"
+        right={showAssemblyButton &&
+          <button type="button" data-primary onClick={()=>setAssemblyOpen(true)} className="work-primary">
+            <Wrench className="h-4 w-4"/>
+            {capabilities.canAuthorizeAssembly ? '电芯供货授权' : '装配清单'}
+          </button>
         }
       />
 
-      {traceError && <p role="alert">{traceError}</p>}
+      {failedCatalogs && <div role="alert" className="card-surface flex flex-wrap items-center justify-between gap-3 p-4">
+        <span>{failedCatalogs}目录读取失败。已加载的追溯对象仍可使用。</span>
+        <button type="button" className="work-secondary" onClick={() => {
+          if (batchCatalog.error !== null) void batchCatalog.load();
+          if (assetCatalog.error !== null) void assetCatalog.load();
+        }}>重试目录</button>
+      </div>}
       {data?.ancestry && <p role="status" className="card-surface p-3">当前装配路径　{[data.asset!, ...data.ancestry].map(node => node.id).join(' → ')}{!data.ancestry.length && '（未装配）'}</p>}
       {/* 四种追溯视角切换栏 */}
-      <div className="card-surface p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap gap-1.5 text-xs font-semibold">
+      <section className="card-surface trace-chooser">
+        <div className="trace-selection">
+          <div className="trace-modes" role="group" aria-label="追溯方向">
             {[
-              { id: 'batch', label: '1. 批次影响范围追溯' },
-              { id: 'forward', label: '2. 正向追溯（电芯→PACK）' },
-              { id: 'reverse', label: '3. 反向追溯（PACK→电芯）' },
-              { id: 'history', label: '4. 历史拆装换件追溯' },
+              { id: 'batch', label: '批次影响范围', available: batches.length > 0 },
+              { id: 'forward', label: '电芯 → PACK', available: cellsAll.length > 0 },
+              { id: 'reverse', label: 'PACK → 电芯', available: packs.length > 0 },
+              { id: 'history', label: '历史拆装换件', available: batches.length > 0 },
             ].map(tab => (
               <button
                 key={tab.id}
                 type="button"
+                aria-pressed={traceMode === tab.id}
+                disabled={!tab.available}
                 onClick={() => {
                   if (tab.id === 'batch' || tab.id === 'history') {
                     const bId = selectedBatch || batches[0]?.id;
-                    if (bId) void runBatchTrace(bId, tab.id as 'batch' | 'history');
+                    if (bId) selectTrace(bId, tab.id);
                   } else if (tab.id === 'reverse') {
                     const pId = packs.find(p => p.id === selectedAsset)?.id ?? packs[0]?.id;
-                    if (pId) void runAssetTrace(pId, 'reverse');
+                    if (pId) selectTrace(pId, 'reverse');
                   } else {
                     const cell = cellsAll.find(c => c.id === selectedAsset) ?? cellsAll[0];
-                    if (cell) chooseCell(cell.id);
+                    if (cell) selectTrace(cell.id, 'forward');
                   }
                 }}
-                className={`rounded-lg px-3 py-1.5 transition ${
-                  traceMode === tab.id ? 'bg-[#10243A] text-white' : 'bg-[#EDF2F7] text-[#172B3A] hover:bg-slate-200'
-                }`}
               >
                 {tab.label}
               </button>
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <select
+          <div className="trace-choice">
+            <h2 className="text-sm font-semibold text-ink">选择追溯对象</h2>
+            {(traceMode === 'batch' || traceMode === 'history') && <select
+              aria-label="选择电芯批次"
               value={selectedBatch}
-              onChange={e => e.target.value && void runBatchTrace(e.target.value, traceMode === 'history' ? 'history' : 'batch')}
-              className="mono rounded-lg border border-[#dce4ee] bg-white px-2.5 py-1.5 text-xs"
+              onChange={e => e.target.value && selectTrace(e.target.value, traceMode === 'history' ? 'history' : 'batch')}
+              className="mono w-full rounded-lg border border-line bg-white px-3 py-2"
             >
               <option value="">选择电芯批次...</option>
+              {selectedBatch && !batches.some(b => b.id === selectedBatch) && <option value={selectedBatch}>{selectedBatch}</option>}
               {batches.map(b => (
                 <option key={b.id} value={b.id}>
                   {b.id} ({b.cellCount} 电芯)
                 </option>
               ))}
-            </select>
+            </select>}
 
-            <select
+            {(traceMode === 'forward' || traceMode === 'reverse') && <select
               value={selectedAsset}
               aria-label={traceMode === 'forward' ? '正向追溯电芯' : '反向追溯电池包'}
-              onChange={e => {if (!e.target.value) return; if (traceMode === 'forward') chooseCell(e.target.value); else void runAssetTrace(e.target.value,'reverse');}}
-              className="mono rounded-lg border border-[#dce4ee] bg-white px-2.5 py-1.5 text-xs"
+              onChange={e => selectTrace(e.target.value, traceMode)}
+              className="mono w-full rounded-lg border border-line bg-white px-3 py-2"
             >
               <option value="">{traceMode === 'forward' ? '选择电芯...' : '选择电池包 PACK...'}</option>
+              {selectedAsset && !(traceMode === 'forward' ? cellsAll : packs).some(a => a.id === selectedAsset) &&
+                <option value={selectedAsset}>{selectedAsset}</option>}
               {(traceMode === 'forward' ? cellsAll : packs).map(p => (
                 <option key={p.id} value={p.id}>
                   {p.id} ({p.state})
                 </option>
               ))}
-            </select>
+            </select>}
           </div>
         </div>
-      </div>
+        <aside aria-live="polite" className="trace-summary">
+          {batchTrace ? <>
+            <dl className="grid grid-cols-2 gap-3">
+              <div><dt className="text-xs text-slate-600">当前包含 · PACK</dt><dd className="text-2xl font-bold">{currentPacks.size}</dd></div>
+              <div><dt className="text-xs text-slate-600">仅历史关联 · PACK</dt><dd className="text-2xl font-bold">{formerPacks.length}</dd></div>
+            </dl>
+            <p className="mt-2 text-xs text-slate-600">索引区块 {batchTrace.indexedBlock ?? '未知'} · 账本高度 {batchTrace.ledgerHeight}
+              {batchTrace.stale && ' · 索引同步中，范围可能不完整'}</p>
+            {!!batchTrace.historical.uncertainPaths?.length && <details className="work-disclosure mt-2 text-xs">
+              <summary>待核验装配先后顺序 · {batchTrace.historical.uncertainPaths.length} 条</summary>
+              <PagedRecords key={batchTrace.batchId} items={batchTrace.historical.uncertainPaths} label="待核验装配顺序分页">
+                {items => items.map(p => <p className="mt-1 break-all font-mono" key={p.edgeIds.join('|')}>{p.cellId} → {p.moduleId} → {p.packId}</p>)}
+              </PagedRecords>
+            </details>}
+          </> : data?.asset ? <div className="workspace-panel-in" key={data.asset.id}>
+            <h3 className="mono font-semibold">{data.asset.code || data.asset.id}</h3>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <LifecycleBadge state={data.asset.state} label={data.asset.statusLabel} />
+              <QualityBadge quality={data.asset.quality} />
+            </div>
+          </div> : traceError ? <div className="flex flex-wrap items-center justify-between gap-2" role="alert">
+            <span>谱系读取失败，请重试。</span>
+            <button type="button" className="work-secondary" onClick={() => setRevision(n => n + 1)}>重试追溯</button>
+          </div> : <p className="text-sm">{waiting ? '正在查询账本与谱系索引…' : '选择对象后可查看上下游组件及链上状态。'}</p>}
+        </aside>
+      </section>
+
+      {batchTrace && <BatchInvestigation key={actor?.name + batchTrace.batchId} batchId={batchTrace.batchId} />}
 
       {/* 交互式工业谱系图画布（呼应效果图 2） */}
-      <div className="navy-control-panel p-5">
+      <div className="navy-control-panel trace-panel p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="flex items-center gap-2 text-sm font-bold text-white">
@@ -627,8 +495,9 @@ function TraceContent() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <button
+            {batchTrace && <button
               type="button"
+              aria-pressed={showHistorical}
               onClick={() => setShowHistorical(v => !v)}
               className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
                 showHistorical
@@ -637,12 +506,12 @@ function TraceContent() {
               }`}
             >
               {showHistorical ? '含历史装配边' : '仅当前装配'}
-            </button>
+            </button>}
             <button
               type="button"
               onClick={() => setZoom(z => Math.max(0.55, Number((z - 0.15).toFixed(2))))}
               className="rounded-md border border-[#1e3a5c] bg-[#10243A] p-1.5 text-slate-200 hover:bg-[#17324f]"
-              title="缩小"
+              disabled={!graph || zoom <= 0.55} title="缩小"
             >
               <ZoomOut className="h-3.5 w-3.5" />
             </button>
@@ -651,12 +520,13 @@ function TraceContent() {
               type="button"
               onClick={() => setZoom(z => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
               className="rounded-md border border-[#1e3a5c] bg-[#10243A] p-1.5 text-slate-200 hover:bg-[#17324f]"
-              title="放大"
+              disabled={!graph || zoom >= 2.2} title="放大"
             >
               <ZoomIn className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
+              disabled={!graph}
               onClick={resetLayout}
               className="inline-flex items-center gap-1 rounded-md border border-[#1e3a5c] bg-[#10243A] px-2.5 py-1 text-[11px] text-slate-200 hover:bg-[#17324f]"
             >
@@ -667,23 +537,23 @@ function TraceContent() {
         </div>
 
         {!graph ? (
-          <EmptyState title="暂无可展示的谱系节点" dark />
+          waiting ? <p className="trace-loading" role="status">正在读取装配关系…</p>
+            : traceError || !query ? <p className="trace-loading">{traceError ? '重新读取后将展示装配关系' : '请选择追溯对象'}</p>
+            : <EmptyState title="暂无可展示的谱系节点" dark />
         ) : (
           <div
-            onWheel={e => {
-              e.preventDefault();
-              const delta = e.deltaY < 0 ? 0.1 : -0.1;
-              setZoom(z => Math.min(2.2, Math.max(0.55, Number((z + delta).toFixed(2)))));
-            }}
+            ref={canvas}
             onPointerDown={e => {
+              if (e.button || e.pointerType === 'touch') return;
               if ((e.target as HTMLElement).closest('[data-node="true"]')) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
               canvasDrag.current = { startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y };
             }}
             onPointerMove={e => {
               if (nodeDrag.current) {
                 const dx = (e.clientX - nodeDrag.current.startX) / zoom;
                 const dy = (e.clientY - nodeDrag.current.startY) / zoom;
-                if (Math.hypot(dx, dy) > 3) nodeDrag.current.moved = true;
+                if (Math.hypot(dx, dy) > 3) suppressNodeClick.current = true;
                 const id = nodeDrag.current.id;
                 const origDx = nodeDrag.current.origDx;
                 const origDy = nodeDrag.current.origDy;
@@ -701,18 +571,14 @@ function TraceContent() {
               canvasDrag.current = null;
               nodeDrag.current = null;
             }}
-            onPointerLeave={() => {
+            onPointerCancel={() => {
               canvasDrag.current = null;
               nodeDrag.current = null;
             }}
-            className="trace-dark-grid relative h-[410px] cursor-grab overflow-hidden rounded-xl border border-[#1e3a5c] select-none active:cursor-grabbing"
+            className="trace-dark-grid relative cursor-grab overflow-auto rounded-xl border border-[#1e3a5c] select-none active:cursor-grabbing"
           >
-            <div className="pointer-events-none absolute bottom-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-md border border-[#1e3a5c] bg-[#10243A]/90 px-2.5 py-1 text-[10px] text-slate-300">
-              <Move className="h-3 w-3 text-[#0F9D8A]" />
-              拖动节点卡片调整位置 · 拖动画布平移 · 滚轮缩放 · 点击节点高亮路径
-            </div>
-
-            <svg width="100%" height="100%" viewBox={`0 0 ${svgWidth} ${canvasHeight}`}>
+            <svg className="trace-graph" style={{ minWidth: svgWidth }} width="100%" height={canvasHeight}
+              viewBox={`0 0 ${svgWidth} ${canvasHeight}`} aria-label="电池装配与流转关系">
               <defs>
                 <marker id="arr-teal" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
                   <path d="M0,0 L0,6 L7,3 z" fill="#0F9D8A" />
@@ -725,19 +591,11 @@ function TraceContent() {
                 </marker>
               </defs>
 
-              <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-                {[
-                  { x: 120, title: '原料 / 批次', show: graph.cols[0].length > 0 },
-                  { x: 345, title: '电芯单体 (Cell)', show: graph.cols[1].length > 0 },
-                  { x: 570, title: '模组 (Module)', show: graph.cols[2].length > 0 },
-                  { x: 795, title: '电池包 (PACK)', show: graph.cols[3].length > 0 },
-                  { x: 1005, title: '在用 / 退役 / 回收', show: graph.cols[4].length > 0 },
-                ]
-                  .filter(h => h.show)
-                  .map(h => (
+              <g transform={`translate(${pan.x}, ${pan.y})`}><g className="trace-zoom" style={{transform: `scale(${zoom})`}}>
+                {columns.map(({title},index) => ({x:columnX(index), title})).map(h => (
                     <g key={h.title}>
-                      <rect x={h.x - 66} y="8" width="132" height="22" rx="4" fill="#10243A" stroke="#1e3a5c" />
-                      <text x={h.x} y="23" textAnchor="middle" fontSize="10.5" fontWeight="700" fill="#CBD5E1">
+                      <rect x={h.x - 66} y="12" width="132" height="26" rx="4" fill="#10243A" stroke="#1e3a5c" />
+                      <text x={h.x} y="30" textAnchor="middle" fontSize="13" fontWeight="700" fill="#CBD5E1">
                         {h.title}
                       </text>
                     </g>
@@ -749,9 +607,9 @@ function TraceContent() {
                   const p2 = basePos.get(e.to);
                   if (!p1 || !p2) return null;
                   const highlighted = drawerNode ? connectedIds.has(e.from) && connectedIds.has(e.to) : true;
-                  const x1 = p1.x + 86;
+                  const x1 = p1.x + 97;
                   const y1 = p1.y;
-                  const x2 = p2.x - 90;
+                  const x2 = p2.x - 101;
                   const y2 = p2.y;
                   const d = `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`;
                   return (
@@ -786,16 +644,23 @@ function TraceContent() {
                   const st = qualityStyle(node.quality);
                   const isSel = drawerNode?.id === node.id;
                   const dimmed = Boolean(drawerNode && !connectedIds.has(node.id));
-                  const w = 172;
-                  const h = 58;
+                  const w = 194;
+                  const h = 74;
                   return (
                     <g
                       key={node.id}
                       data-node="true"
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`查看 ${node.type} ${node.label} 证据`}
+                      aria-pressed={isSel}
                       style={{ opacity: dimmed ? 0.38 : 1 }}
                       className="cursor-pointer"
                       onPointerDown={ev => {
                         ev.stopPropagation();
+                        suppressNodeClick.current = false;
+                        if (ev.pointerType === 'touch' || ev.button) return;
+                        ev.currentTarget.setPointerCapture(ev.pointerId);
                         const cur = nodeOffsets[node.id] ?? { dx: 0, dy: 0 };
                         nodeDrag.current = {
                           id: node.id,
@@ -803,15 +668,18 @@ function TraceContent() {
                           startY: ev.clientY,
                           origDx: cur.dx,
                           origDy: cur.dy,
-                          moved: false,
                         };
                       }}
                       onClick={ev => {
                         ev.stopPropagation();
-                        if (nodeDrag.current?.moved) return;
+                        if (suppressNodeClick.current) return;
                         setDrawerNode(node);
                       }}
+                      onKeyDown={ev => {
+                        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setDrawerNode(node); }
+                      }}
                     >
+                      <title>{node.label}</title>
                       <rect
                         x={pos.x - w / 2}
                         y={pos.y - h / 2}
@@ -822,21 +690,26 @@ function TraceContent() {
                         stroke={isSel ? '#2563EB' : st.stroke}
                         strokeWidth={isSel ? 2.6 : 1.6}
                       />
-                      <circle cx={pos.x - w / 2 + 12} cy={pos.y - 11} r="4" fill={st.badgeBg} />
-                      <text x={pos.x - w / 2 + 22} y={pos.y - 8} fontSize="9.5" fontWeight="700" fill={st.text}>
+                      <circle cx={pos.x - w / 2 + 12} cy={pos.y - 19} r="4" fill={st.badgeBg} />
+                      <text x={pos.x - w / 2 + 22} y={pos.y - 15} fontSize="12" fontWeight="700" fill={st.text}>
                         {node.type} {node.chemistry ? `· ${node.chemistry}` : ''}
                       </text>
-                      <text x={pos.x - w / 2 + 12} y={pos.y + 8} fontSize="10.5" fontWeight="700" fill="#FFFFFF">
+                      <text x={pos.x - w / 2 + 12} y={pos.y + 5} fontSize="13" fontWeight="700" fill="#FFFFFF">
                         {node.label.length > 20 ? `${node.label.slice(0, 18)}..` : node.label}
                       </text>
-                      <text x={pos.x - w / 2 + 12} y={pos.y + 21} fontSize="9" fill="#94A3B8">
+                      <text x={pos.x - w / 2 + 12} y={pos.y + 24} fontSize="12" fill="#b9c9da">
                         {node.code ? `码 ..${node.code.slice(-8)}` : node.state ?? '关联谱系节点'}
                       </text>
                     </g>
                   );
                 })}
-              </g>
+              </g></g>
             </svg>
+            <div className="trace-guide">
+              <span>{columns.reduce((count, col) => count+col.items.length,0)} 个节点 · {graph.edges.length} 条关系</span>
+              <span>点击节点查看证据</span>
+              <span><Move size={14}/>拖动排布 · Alt + 滚轮缩放</span>
+            </div>
           </div>
         )}
       </div>
@@ -848,21 +721,21 @@ function TraceContent() {
             title={`受影响 PACK 清单与完整装配路径（现行 ${data.trace.current.packIds.length} · 含历史 ${data.trace.historical.packIds.length}）`}
             subtitle="一旦某批次电芯发现内阻或容量异常，立即锁定全部受影响模组、PACK 及当前持有企业"
             action={
-              <Link
-                href="/risk"
+              actor?.mspId==='LabOrgMSP' && ['auditor','inspector'].includes(actor.role) ? <Link
+                href="/inspections#measurement-evidence"
                 className="inline-flex items-center gap-1 rounded-lg bg-[#DC5353] px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-600"
               >
                 <ShieldAlert className="h-3.5 w-3.5" />
-                演练异常电芯放行阻断
-              </Link>
+                核对检测量测依据
+              </Link> : undefined
             }
           />
 
-          {data.trace.historical.paths.length === 0 ? (
-            <EmptyState title="该批次暂未装配至下游 PACK" />
+          {visiblePaths.length === 0 ? (
+            <EmptyState title={showHistorical ? '当前索引未发现已确认的下游 PACK 路径' : '当前未装配至下游 PACK'} />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+            <div className="work-ledger overflow-x-auto">
+              <table aria-label="电池包装配路径" className="w-full text-left text-sm">
                 <thead className="border-b border-[#dce4ee] text-[11px] text-[#64748B]">
                   <tr>
                     <th className="py-2 pr-3">序号</th>
@@ -874,13 +747,13 @@ function TraceContent() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#EDF2F7]">
-                  {data.trace.historical.paths.map((path, idx) => {
+                  {visiblePaths.map((path, idx) => {
                     const pAsset = data.trace?.packs.find(p => p.id === path.packId);
                     return (
                       <tr key={`${path.packId}-${idx}`} className="hover:bg-[#F4F7FA]">
                         <td className="mono py-2.5 pr-3 text-[#64748B]">{idx + 1}</td>
                         <td className="mono py-2.5 pr-3 font-bold text-[#172B3A]">{path.packId}</td>
-                        <td className="mono py-2.5 pr-3 text-[11px] text-[#172B3A]">
+                        <td data-field="装配路径" className="record-wide mono py-2.5 pr-3 text-[11px] text-[#172B3A]">
                           {data.trace?.batchId} → {path.cellId} → {path.moduleId} → {path.packId}
                         </td>
                         <td className="whitespace-nowrap py-2.5 pr-3">
@@ -895,7 +768,7 @@ function TraceContent() {
                         <td className="whitespace-nowrap py-2.5 pr-3">
                           {pAsset ? <LifecycleBadge state={pAsset.state} /> : '—'}
                         </td>
-                        <td className="whitespace-nowrap py-2.5 text-right">
+                        <td className="record-end record-actions whitespace-nowrap py-2.5 text-right">
                           {pAsset && (
                             <Link
                               href={`/identity?code=${encodeURIComponent(pAsset.code)}`}
@@ -968,6 +841,10 @@ function TraceContent() {
                   <span className="mono font-bold text-[#2563EB]">{drawerNode.code}</span>
                 </div>
               )}
+              {drawerNode.type === 'BATCH' && data?.batchMeta?.materialLotIds.length ? (
+                <div><span className="text-[#64748B]">关联原料批次</span>
+                  <p className="mt-1 break-all font-mono">{data.batchMeta.materialLotIds.join('、')}</p></div>
+              ) : null}
               {drawerNode.chemistry && (
                 <div className="flex justify-between">
                   <span className="text-[#64748B]">材料体系</span>
@@ -992,8 +869,8 @@ function TraceContent() {
               {drawerNode.type === 'PACK' && (
                 <button
                   type="button"
-                  onClick={() => void runAssetTrace(drawerNode.id, 'reverse')}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#10243A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#17324f]"
+                  onClick={() => selectTrace(drawerNode.id, 'reverse')}
+                  className="work-secondary"
                 >
                   <Layers className="h-3.5 w-3.5" />
                   以此 PACK 反向追溯电芯
@@ -1002,7 +879,7 @@ function TraceContent() {
               {drawerNode.code && (
                 <Link
                   href={`/identity?code=${encodeURIComponent(drawerNode.code)}`}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                  className="work-primary"
                 >
                   打开数字身份证 <ArrowRight className="h-3.5 w-3.5" />
                 </Link>
@@ -1016,206 +893,23 @@ function TraceContent() {
       <SlideDrawer
         open={assemblyOpen}
         onClose={() => setAssemblyOpen(false)}
-        title="受控电池装配授权与 BOM 绑定 / 拆解"
-        subtitle={`当前身份：${actor?.name ?? '—'} (${actor?.roleLabel ?? ''}) · 支持历史边版本保留`}
+        title={capabilities.canAuthorizeAssembly ? '电芯供货授权' : '装配清单'}
+        subtitle={capabilities.canAuthorizeAssembly ? '选择目标模组，再核对可供货的电芯。' : '提交前核对保留、新增和移除的组件。历史装配记录会保留。'}
       >
-        <div className="space-y-5 text-xs">
-          {assemblyBanner && <TxResultBanner result={assemblyBanner} onClose={() => setAssemblyBanner(null)} />}
-
-          {!roleScoped && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-ink-secondary">演示模式 · 切换证书：</span>
-              <button
-                type="button"
-                disabled={switching}
-                onClick={() => void switchActor('cell-manufacturer')}
-                className={`mono cursor-pointer rounded-md border px-2.5 py-1 font-medium transition ${
-                  actor?.name === 'cell-manufacturer'
-                    ? 'border-brand bg-brand/10 text-brand'
-                    : 'border-line bg-canvas text-ink hover:border-brand'
-                }`}
-              >
-                cell-manufacturer (授权电芯供应)
-              </button>
-              <button
-                type="button"
-                disabled={switching}
-                onClick={() => void switchActor('pack-assembler')}
-                className={`mono cursor-pointer rounded-md border px-2.5 py-1 font-medium transition ${
-                  actor?.name === 'pack-assembler'
-                    ? 'border-teal bg-teal/10 text-teal'
-                    : 'border-line bg-canvas text-ink hover:border-teal'
-                }`}
-              >
-                pack-assembler (装配绑定)
-              </button>
-            </div>
-          )}
-
-          {(!roleScoped || capabilities.canAuthorizeAssembly) && (
-            <form onSubmit={submitAssemblyAuth} className="subtle-surface space-y-3 p-4">
-              <div className="font-bold text-ink">1. 电芯装配供应授权（AuthorizeAssembly · 需 cell-manufacturer）</div>
-              <div>
-                <label className="mb-1 block font-semibold text-ink-secondary">
-                  选择电芯 (childId · 仅「未装配 REGISTERED」电芯可授权)
-                </label>
-                <select
-                  value={authChildId}
-                  onChange={e => setAuthChildId(e.target.value)}
-                  className="mono w-full rounded-lg border border-line bg-white px-2.5 py-2 outline-none focus:border-brand"
-                >
-                  {[...cellsAll]
-                    .sort((a, b) => Number(a.state !== 'REGISTERED' || Boolean(a.parentId)) - Number(b.state !== 'REGISTERED' || Boolean(b.parentId)))
-                    .map(c => {
-                      const ok = c.state === 'REGISTERED' && !c.parentId && c.holderMSP === 'CellOrgMSP';
-                      return (
-                        <option key={c.id} value={c.id}>
-                          {ok ? '✓ ' : '✗ '}
-                          {c.id} ({c.state}
-                          {c.parentId ? ' · 已装配不可重复授权' : ''})
-                        </option>
-                      );
-                    })}
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block font-semibold text-ink-secondary">
-                  目标模组 (parentId · 仅「未装配 REGISTERED」模组可接收授权)
-                </label>
-                <select
-                  value={authParentId}
-                  onChange={e => setAuthParentId(e.target.value)}
-                  className="mono w-full rounded-lg border border-line bg-white px-2.5 py-2 outline-none focus:border-brand"
-                >
-                  {[...modulesAll]
-                    .sort((a, b) => Number(a.state !== 'REGISTERED') - Number(b.state !== 'REGISTERED'))
-                    .map(m => (
-                      <option key={m.id} value={m.id}>
-                        {m.state === 'REGISTERED' ? '✓ ' : '✗ '}
-                        {m.id} ({m.state}
-                        {m.state !== 'REGISTERED' ? ' · 已装配不可接收新供货授权' : ''})
-                      </option>
-                    ))}
-                </select>
-              </div>
-              {(!authCellEligible || !authModEligible) && (
-                <div className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-[11px] text-[#8a5808]">
-                  状态预检提示：
-                  {!authCellEligible && `电芯 ${authChildId || '—'} 当前不是未装配状态或已绑定父模组；`}
-                  {!authModEligible && `模组 ${authParentId || '—'} 当前不是未装配 (REGISTERED) 状态。`}
-                  提交将被链码以 <strong className="mono">INVALID_SUPPLY</strong> 拒绝（非证书问题）。
-                </div>
-              )}
-              <button
-                type="submit"
-                disabled={assemblyBusy || identityLoading || switching}
-                className="w-full cursor-pointer rounded-lg bg-brand py-2 font-semibold text-white transition hover:bg-brand-hover disabled:opacity-50"
-              >
-                {assemblyBusy ? '链码背书提交中...' : `以 ${actor?.name ?? '当前身份'} 提交供货装配授权`}
-              </button>
-            </form>
-          )}
-
-          {(!roleScoped || capabilities.canBindAssembly) && (
-            <form onSubmit={submitAssemblyBind} className="subtle-surface space-y-3 p-4">
-              <div className="font-bold text-ink">2. 模组 / PACK 装配绑定或完整拆解（ReplaceAssembly · 需 pack-assembler）</div>
-              <div>
-                <label className="mb-1 block font-semibold text-ink-secondary">
-                  父级组件 (MODULE 或 PACK · 仅未放行/未投用状态可编辑 BOM)
-                </label>
-                <select
-                  value={bindParentId}
-                  onChange={e => setBindParentId(e.target.value)}
-                  className="mono w-full rounded-lg border border-line bg-white px-2.5 py-2 outline-none focus:border-brand"
-                >
-                  {[...modulesAll, ...packs]
-                    .sort(
-                      (a, b) =>
-                        Number(!(a.holderMSP === 'PackOrgMSP' && ['REGISTERED', 'ASSEMBLED'].includes(a.state))) -
-                        Number(!(b.holderMSP === 'PackOrgMSP' && ['REGISTERED', 'ASSEMBLED'].includes(b.state))),
-                    )
-                    .map(p => {
-                      const editable = p.holderMSP === 'PackOrgMSP' && ['REGISTERED', 'ASSEMBLED'].includes(p.state);
-                      return (
-                        <option key={p.id} value={p.id}>
-                          {editable ? '✓ ' : '🔒 '}
-                          {p.id} ({p.type} · rev {p.assemblyVersion} · {p.state}
-                          {!editable ? ' · 已锁定' : ''})
-                        </option>
-                      );
-                    })}
-                </select>
-              </div>
-              {!bindParentEditable && selectedBindParent && (
-                <div className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-[11px] text-[#8a5808]">
-                  状态预检提示：<strong className="mono">{selectedBindParent.id}</strong> 当前处于{' '}
-                  <strong className="mono">{selectedBindParent.state}</strong> 状态（或持有方非 PackOrgMSP），链码禁止修改已放行/在用/报废资产的 BOM，提交将返回{' '}
-                  <strong className="mono">INVALID_ASSEMBLY</strong>（非证书问题）。
-                </div>
-              )}
-              <div>
-                <label className="mb-1 block font-semibold text-ink-secondary">
-                  子组件 ID 列表（逗号分隔；留空提交即为完整拆解）
-                </label>
-                <input
-                  type="text"
-                  value={bindChildrenText}
-                  onChange={e => setBindChildrenText(e.target.value)}
-                  placeholder="例如 cell-1, cell-2（留空执行完整拆解）"
-                  className="mono w-full rounded-lg border border-line bg-white px-2.5 py-2 outline-none focus:border-brand"
-                />
-                {candidateChildrenForBind.length > 0 && (
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-ink-secondary">可选同体系子件：</span>
-                    {candidateChildrenForBind.slice(0, 8).map(ch => {
-                      const currentList = bindChildrenText
-                        .split(',')
-                        .map(s => s.trim())
-                        .filter(Boolean);
-                      const picked = currentList.includes(ch.id);
-                      return (
-                        <button
-                          key={ch.id}
-                          type="button"
-                          onClick={() => {
-                            const next = picked
-                              ? currentList.filter(x => x !== ch.id)
-                              : [...currentList, ch.id];
-                            setBindChildrenText(next.join(', '));
-                          }}
-                          className={`mono cursor-pointer rounded-md border px-2 py-0.5 text-[11px] transition ${
-                            picked
-                              ? 'border-brand bg-brand text-white'
-                              : 'border-line bg-white text-ink hover:border-brand'
-                          }`}
-                        >
-                          {picked ? '✓ ' : '+ '}
-                          {ch.id}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-              <button
-                type="submit"
-                disabled={assemblyBusy || identityLoading || switching}
-                className="w-full cursor-pointer rounded-lg bg-navy-900 py-2 font-semibold text-white transition hover:bg-navy-800 disabled:opacity-50"
-              >
-                {assemblyBusy ? '链码背书提交中...' : `以 ${actor?.name ?? '当前身份'} 执行装配绑定 / 版本化拆解`}
-              </button>
-            </form>
-          )}
-        </div>
+        {actor && !switching && showAssemblyButton &&
+          <AssemblyWorkbench key={actor.name} actor={actor} supply={capabilities.canAuthorizeAssembly} currentBatch={selectedBatch}
+            receipts={assemblyReceipts} setReceipts={setAssemblyReceipts} />}
       </SlideDrawer>
     </div>
   );
 }
 
 export default function TracePage() {
+  const { actor, switching } = useIdentity();
+  if (!actor || switching) return <p role="status">正在读取岗位权限…</p>;
   return (
     <Suspense fallback={<div className="card-surface p-8 text-center text-sm text-[#64748B]">正在加载交互式谱系追溯中心...</div>}>
-      <TraceContent />
+      <TraceContent key={actor.name} />
     </Suspense>
   );
 }

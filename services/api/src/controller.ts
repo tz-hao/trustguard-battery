@@ -1,6 +1,8 @@
+import {AuditService} from './audit.js';
+import {labDecision} from './lab-decisions.js';
 import { Body, Controller, Get, HttpException, Inject, Param, Post, Query, Req, Res } from '@nestjs/common';
 import type { Response } from 'express';
-import { ApiBody, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBody, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import type { AuthenticatedRequest } from './auth.js';
 import type { Asset } from './types.js';
@@ -9,6 +11,7 @@ import { TransactionService } from './transactions.js';
 import { RiskService } from './risk.js';
 import { projectBattery } from './projection.js';
 import { FileService } from './files.js';
+import type { InspectionReference } from './report-subject.js';
 import { IngestionService } from './ingestion.js';
 import { TraceService } from './trace.js';
 import { PolicyService } from './policy.js';
@@ -19,6 +22,7 @@ import { verifyMesFile } from './mes.js';
 import { ScanService } from './scans.js';
 import { HealthService } from './health.js';
 import { OverviewService } from './overview.js';
+import { correctionNotes } from './correction-review.js';
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/);
 const commandBody = z.object({ requestId: id, data: z.record(z.string(), z.unknown()) }).strict();
@@ -52,6 +56,7 @@ export class BatteryController {
     @Inject(ScanService) private readonly scans: ScanService,
     @Inject(HealthService) private readonly healthService:HealthService,
     @Inject(OverviewService) private readonly overview: OverviewService,
+    @Inject(AuditService) private readonly audit:AuditService,
   ) {}
 
   @Post('scans')
@@ -62,33 +67,84 @@ export class BatteryController {
   @Get('health')
   health() { return { status: 'ok', network: 'local', mode: 'fabric', simulationData: true }; }
 
+  @Get('releases/:id/review')
+  reviewRelease(@Req() req: AuthenticatedRequest, @Param('id') releaseId: string) {
+    return this.risk.reviewRelease(req.actor, id.parse(releaseId));
+  }
+
+  @Post('releases/:id/current-analysis')
+  currentReleaseAnalysis(@Req() req: AuthenticatedRequest, @Param('id') releaseId: string) {
+    return this.risk.reviewRelease(req.actor, id.parse(releaseId), true);
+  }
+
   @Get('overview/dashboard')
   overviewDashboard(@Req() req: AuthenticatedRequest) { return this.overview.dashboard(req.actor); }
 
+  @Get('lab/fixtures/:scenario')
+  async readFixture(@Req() req:AuthenticatedRequest,@Param('scenario') scenario:string) {
+    if(scenario==='a3') {
+      const {digest}=await this.files.labReport(req.actor);
+      return {digest,observation:'检测报告原签名验证通过，关联仿真电芯已从账本回读'};
+    }
+    throw new HttpException({code:'LAB_UNKNOWN_CASE'},404);
+  }
+
+  @Post('lab/decision/:scenario')
+  async labDecision(@Req() req:AuthenticatedRequest,@Param('scenario') scenario:string,@Body() body:unknown){
+    z.object({}).strict().parse(body);
+    const decision=await labDecision(scenario,req.actor,this.fabric,this.policies);
+    return this.audit.archiveLabDecision(req.actor.actorHash,{...decision,actor:req.actor.identity.name});
+  }
+
+  @Get('overview/lab-code-sample')
+  labCodeSample(@Req() req:AuthenticatedRequest,@Query('id') sampleId?:string) {
+    return this.overview.labCodeSample(req.actor, sampleId === undefined ? undefined : id.parse(sampleId));
+  }
+
   @Get('overview/assets')
   overviewAssets(
+    @Req() req: AuthenticatedRequest,
     @Query('type') type?: string,
     @Query('state') state?: string,
     @Query('quality') quality?: string,
     @Query('q') q?: string,
-  ) { return this.overview.assets({ type, state, quality, q }); }
+  ) {
+    const { mspId, role } = req.actor.identity;
+    const supplyVisible = (mspId === 'CellOrgMSP' && role === 'manufacturer') ||
+      (mspId === 'PackOrgMSP' && role === 'assembler');
+    return this.overview.assets({ type, state, quality, q }, supplyVisible);
+  }
 
   @Get('overview/batches')
-  overviewBatches() { return this.overview.batches(); }
+  overviewBatches(@Req() req: AuthenticatedRequest) {
+    const {identity,workspace,taskAsset} = req.actor;
+    const quality = workspace === 'business' && !taskAsset && identity.mspId === 'LabOrgMSP' &&
+      (identity.role === 'inspector' || identity.role === 'auditor');
+    return this.overview.batches(quality);
+  }
 
   @Get('overview/inspections')
-  overviewInspections() { return this.overview.inspections(); }
+  overviewInspections(@Req() req:AuthenticatedRequest) {return this.overview.inspections(req.actor.workspace==='management');}
 
   @Get('overview/transfers')
-  overviewTransfers() { return this.overview.transfers(); }
+  overviewTransfers(@Req() req:AuthenticatedRequest) { return this.overview.transfers(req.actor); }
 
   @Get('transfers/:id')
-  transfer(@Req() req: AuthenticatedRequest, @Param('id') transferId: string) {
-    return this.fabric.query(req.actor.identity, 'transfer', id.parse(transferId));
+  async transfer(@Req() req: AuthenticatedRequest, @Param('id') transferId: string) {
+    const transfer=await this.fabric.query<{fromMSP:string;toMSP:string;packId:string}>(req.actor.identity, 'transfer', id.parse(transferId));
+    if (![transfer.fromMSP,transfer.toMSP].includes(req.actor.identity.mspId) || (req.actor.taskAsset && transfer.packId!==req.actor.taskAsset))
+      throw new HttpException({code:'TRANSFER_SCOPE_REQUIRED'},403);
+    return transfer;
   }
 
   @Get('overview/releases')
   overviewReleases(@Req() req: AuthenticatedRequest) { return this.overview.releases(req.actor); }
+
+  @Get('overview/policies')
+  overviewPolicies(@Req() req: AuthenticatedRequest) { return this.overview.policies(req.actor); }
+
+  @Get('overview/investigation-audit')
+  investigationAudit(@Req() req:AuthenticatedRequest,@Query('id') id?:string){return this.overview.investigationAudit(req.actor,z.string().uuid().optional().parse(id));}
 
   @Get('overview/audit')
   overviewAudit(@Req() req: AuthenticatedRequest, @Query('batch') batch?: string) {
@@ -146,7 +202,12 @@ export class BatteryController {
   ancestry(@Req() req: AuthenticatedRequest,@Param('id') assetId:string){return this.fabric.query(req.actor.identity,'ancestry',id.parse(assetId));}
 
   @Get('assets/:id/inspections')
-  inspections(@Req() req: AuthenticatedRequest, @Param('id') assetId: string) { return this.fabric.query(req.actor.identity, 'inspections', id.parse(assetId)); }
+  @ApiQuery({ name: 'view', required: false, enum: ['holder-access'], description: '仅为当前持有方返回可读标记，不读取报告正文。' })
+  async inspections(@Req() req: AuthenticatedRequest, @Param('id') assetId: string, @Query('view') view?: string) {
+    const target = id.parse(assetId);
+    const records = await this.fabric.query<InspectionReference[]>(req.actor.identity, 'inspections', target);
+    return view === 'holder-access' ? this.files.inspectionAccess(req.actor, target, records) : records;
+  }
 
   @Get('assets/:id/history')
   history(@Req() req:AuthenticatedRequest,@Param('id') assetId:string){return this.fabric.query(req.actor.identity,'history',id.parse(assetId));}
@@ -161,7 +222,11 @@ export class BatteryController {
   corrections(@Req() req:AuthenticatedRequest,@Param('id') assetId:string){return this.fabric.query(req.actor.identity,'corrections',id.parse(assetId));}
 
   @Get('transactions/:requestId')
-  transaction(@Req() req: AuthenticatedRequest, @Param('requestId') requestId: string) { return this.transactions.status(req.actor, id.parse(requestId)); }
+  @ApiQuery({name:'include', required:false, enum:['report'], description:'原检测岗位核对工作台质检单的报告保存状态。'})
+  transaction(@Req() req: AuthenticatedRequest, @Param('requestId') requestId: string, @Query('include') include?: string) {
+    const ref = id.parse(requestId);
+    return include === 'report' ? this.transactions.inspectionStatus(req.actor, ref) : this.transactions.status(req.actor, ref);
+  }
 
   @Get('trace/batch/:id')
   traceBatch(@Req() req: AuthenticatedRequest,@Param('id') batchId: string){return this.trace.batch(req.actor,id.parse(batchId));}
@@ -184,8 +249,27 @@ export class BatteryController {
   async command(@Req() req: AuthenticatedRequest, @Param('resource') resource: string, @Body() body: unknown) {
     const action = actionMap[resource];
     if (!action) throw new HttpException({ code: 'UNKNOWN_ACTION' }, 404);
-    const input = commandBody.parse(body);
-    const command={...input,action};
+    const input = action==='ProposeLifecycleCorrection'
+      ? commandBody.extend({notes:correctionNotes.optional()}).parse(body)
+      : commandBody.parse(body);
+    if(req.actor.taskAsset){
+      let packId=input.data.assetId ?? input.data.packId;
+      if(resource.startsWith('transfer-') && resource!=='transfer-drafts'){
+        const tr=await this.fabric.query<{packId:string}>(req.actor.identity,'transfer',id.parse(input.data.id));
+        packId=tr.packId;
+      }
+      if(action==='ApplyLifecycleCorrection'){
+        const taskCorrections=await this.fabric.query<{id:string;assetId:string}[]>(req.actor.identity,'corrections',req.actor.taskAsset);
+        packId=taskCorrections.find(c=>c.id===input.data.id)?.assetId;
+      }
+      if(packId!==req.actor.taskAsset) throw new HttpException({code:'TASK_ASSET_MISMATCH'},403);
+    }
+    const data={...input.data};
+    if ('notes' in input && input.notes) {
+      const notes=correctionNotes.parse(input.notes);
+      Object.assign(data,await this.overview.captureCorrectionNotes(req.actor,input.requestId,notes));
+    }
+    const command={requestId:input.requestId,data,action};
     const replay=await this.transactions.replay(req.actor,command);
     if(replay)return replay;
     // The two historical HTTP operations still return dispatch and final custody.
@@ -217,19 +301,28 @@ export class BatteryController {
   }
 
   @Post('reports')
-  uploadReport(@Req() req: AuthenticatedRequest, @Body() body: unknown) { return this.files.upload(req.actor, body); }
+  async uploadReport(@Req() req: AuthenticatedRequest, @Body() body: unknown) {
+    if(req.actor.taskAsset==='@lab:fixture:a3'){
+      z.object({}).strict().parse(body);
+      return this.files.upload(req.actor,(await this.files.labReport(req.actor)).input);
+    }
+    return this.files.upload(req.actor, body);
+  }
 
   @Get('quality/:subject')
-  async qualitySubject(@Req() req: AuthenticatedRequest,@Param('subject') subject:string) {
-    const batch=subject.startsWith('batch:');
-    const target=id.parse(batch ? subject.slice(6) : subject);
-    const [state, reports, proposal, retests]=await Promise.all([
-      this.fabric.query(req.actor.identity,batch?'batchStatus':'asset',target),
-      this.fabric.query(req.actor.identity,batch?'batchInspections':'inspections',target),
-      this.fabric.query(req.actor.identity,'retest',subject),
-      this.fabric.query(req.actor.identity,'retests',subject)
+  @ApiQuery({ name: 'view', required: false, enum: ['current'], description: '只读当前状态与复检提议。省略时包含报告与复检历史。' })
+  async qualitySubject(@Req() req: AuthenticatedRequest, @Param('subject') subject: string, @Query('view') view?: string) {
+    const batch = subject.startsWith('batch:');
+    const target = id.parse(batch ? subject.slice(6) : subject);
+    const identity = req.actor.identity;
+    const current = view === 'current';
+    const [state, reports, proposal, retests] = await Promise.all([
+      this.fabric.query(identity, batch ? 'batchStatus' : 'asset', target),
+      current ? undefined : this.fabric.query(identity, batch ? 'batchInspections' : 'inspections', target),
+      this.fabric.query(identity, 'retest', subject),
+      current ? undefined : this.fabric.query(identity, 'retests', subject),
     ]);
-    return {state,reports,proposal,retests};
+    return current ? { state, proposal } : { state, reports, proposal, retests };
   }
 
   @Post('imports/mes')

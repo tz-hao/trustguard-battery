@@ -6,9 +6,14 @@ import io
 import json
 import re
 import tarfile
-from pathlib import PurePosixPath
+import os
+from pathlib import Path, PurePosixPath
 
-from toolchain import ROOT, RUNTIME
+from toolchain import ROOT, RUNTIME as DEFAULT_RUNTIME
+
+# Use the same deployment package as the API's configured test network.
+identity_file = os.environ.get('TRUSTGUARD_IDENTITIES_FILE')
+RUNTIME = Path(identity_file).resolve().parent if identity_file else DEFAULT_RUNTIME
 
 def digest(files):
     value = hashlib.sha256()

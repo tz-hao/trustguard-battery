@@ -29,7 +29,7 @@ function readCode(jsQR: Decoder, image: CanvasImageSource, width: number, height
   return code;
 }
 
-export function BatteryScanner({ onRead }: { onRead: (code: string, record: boolean) => void }) {
+export function BatteryScanner({ onRead, canRecord }: { canRecord: boolean; onRead: (code: string, record: boolean) => void }) {
   const video = useRef<HTMLVideoElement>(null);
   const [record, setRecord] = useState(false);
   const [active, setActive] = useState(false);
@@ -58,7 +58,7 @@ export function BatteryScanner({ onRead }: { onRead: (code: string, record: bool
             const code = readCode(decode, player, player.videoWidth, player.videoHeight);
             if (code) {
               setActive(false);
-              onRead(code, record);
+              onRead(code, canRecord && record);
               return;
             }
             timer = setTimeout(frame, 200);
@@ -81,11 +81,11 @@ export function BatteryScanner({ onRead }: { onRead: (code: string, record: bool
       clearTimeout(timer);
       stream?.getTracks().forEach(t => t.stop());
     };
-  }, [active, onRead, record]);
+  }, [active, canRecord, onRead, record]);
 
   return (
-    <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-line bg-canvas/80 px-3.5 py-2.5 text-xs">
-      <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-ink-secondary select-none">
+    <div className="battery-scanner flex flex-wrap items-center gap-3 text-xs">
+      {canRecord && <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-ink-secondary select-none">
         <input
           type="checkbox"
           checked={record}
@@ -94,7 +94,7 @@ export function BatteryScanner({ onRead }: { onRead: (code: string, record: bool
           className="h-3.5 w-3.5 rounded border-line accent-brand"
         />
         扫码时登记本站
-      </label>
+      </label>}
 
       <button
         type="button"
@@ -112,7 +112,7 @@ export function BatteryScanner({ onRead }: { onRead: (code: string, record: bool
         {active ? '关闭相机' : '相机扫码查档'}
       </button>
 
-      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-white px-3 py-1.5 font-semibold text-ink transition hover:border-brand/40 hover:bg-subtle/60">
+      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-white focus-within:outline-2 focus-within:outline-brand px-3 py-1.5 font-semibold text-ink transition hover:border-brand/40 hover:bg-subtle/60">
         <ImageUp className="h-3.5 w-3.5 text-teal" />
         <span>识别二维码图片</span>
         <input
@@ -132,7 +132,7 @@ export function BatteryScanner({ onRead }: { onRead: (code: string, record: bool
               const { default: decode } = await import('jsqr');
               const code = readCode(decode, img, img.width, img.height);
               if (!code) throw new Error('未识别到二维码');
-              onRead(code, record);
+              onRead(code, canRecord && record);
             } catch (err) {
               setMessage(err instanceof Error ? err.message : '图片读取失败');
             } finally {

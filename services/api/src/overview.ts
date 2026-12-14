@@ -1,3 +1,8 @@
+import { investigationAudit } from './investigation-audit.js';
+import { canonicalJson, sha256 } from './config.js';
+import { readCorrectionInbox, saveCorrectionNotes, type correctionNotes } from './correction-review.js';
+import type { z } from 'zod';
+import { releaseAssessment } from './release-candidates.js';
 import { HttpException } from '@nestjs/common';
 import { Database } from './database.js';
 import { FabricService } from './gateway.js';
@@ -14,10 +19,14 @@ const orgLabels: Record<Organization, string> = {
 };
 
 export function isActivePendingRelease(
-  release: { state?: unknown; expiresAt?: unknown; risk?: { expiresAt?: unknown } | null },
+  release: { state?: unknown; policyVersion?: unknown; expiresAt?: unknown; risk?: { expiresAt?: unknown } | null },
   now = Date.now(),
+  currentVersion?: unknown,
 ): boolean {
   if (release.state !== 'PENDING') return false;
+  // Keep an unversioned row conservative. A superseded policy cannot be finalized.
+  if (typeof currentVersion === 'number' && typeof release.policyVersion === 'number' &&
+      release.policyVersion < currentVersion) return false;
   if (typeof release.expiresAt === 'string' && Date.parse(release.expiresAt) <= now) return false;
   if (typeof release.risk?.expiresAt === 'string' && Date.parse(release.risk.expiresAt) <= now) return false;
   return true;
@@ -43,6 +52,16 @@ export class OverviewService {
 
   private riskUrl() {
     return process.env.TRUSTGUARD_RISK_URL ?? 'https://localhost:18000';
+  }
+
+  private registeredPacks() {
+    return this.db.pool.query<{ body: Asset }>(
+      `SELECT a.body FROM asset_index a
+       LEFT JOIN state_index registration ON registration.state_key = 'code:' || a.code
+         AND registration.body = to_jsonb(a.id)
+       WHERE a.body->>'type' = 'PACK'
+       ORDER BY registration.block_number DESC NULLS LAST, a.id`,
+    );
   }
 
   private async makerMap(): Promise<Map<string, { name: string; simulation: boolean; sourceHash: string }>> {
@@ -144,7 +163,7 @@ export class OverviewService {
     });
 
     const nowMs = Date.now();
-    const pendingReleases = releaseRows.rows.map(r => r.body).filter(r => isActivePendingRelease(r, nowMs));
+    const pendingReleases = releaseRows.rows.map(r => r.body).filter(r => isActivePendingRelease(r, nowMs, policy.version));
     const pendingTransfers = transferRows.rows.map(r => r.body).filter(t => isActivePendingTransfer(t, nowMs));
     const nextBlock = BigInt(cursorRows.rows[0]?.next_block ?? '0');
 
@@ -202,9 +221,43 @@ export class OverviewService {
     };
   }
 
-  async assets(filters: { type?: string; state?: string; quality?: string; q?: string }) {
+  async labCodeSample(actor:AuthenticatedActor, sampleId?:string) {
+    if (actor.workspace !== 'management' || actor.identity.role !== 'admin') {
+      throw new HttpException({code:'FORBIDDEN'},403);
+    }
+    const org = actor.identity.mspId;
+    const {rows} = await this.db.pool.query<{id:string}>(
+      `SELECT id FROM asset_index WHERE body->>'holderMSP'=$1 AND body->>'simulation'='true'
+       AND code ~ '^[A-Z0-9]{24}$' AND ($2::text IS NULL OR id=$2)
+       ORDER BY block_number DESC,id LIMIT 1`,[org,sampleId??null]);
+    const unavailable = () => new HttpException({code:'LAB_SAMPLE_UNAVAILABLE'},404);
+    if (!rows.length) throw unavailable();
+    const asset = await this.fabric.query<Asset>(actor.identity,'asset',rows[0].id);
+    if (asset.id !== rows[0].id || asset.simulation !== true || asset.holderMSP !== org || !/^[A-Z0-9]{24}$/.test(asset.code)) {
+      throw unavailable();
+    }
+    return {id:asset.id,code:asset.code,holderMSP:org,digest:sha256(canonicalJson(asset))};
+  }
+
+  async assets(filters: { type?: string; state?: string; quality?: string; q?: string }, supplyVisible = false) {
+    // Read the lower bound before the catalog so a concurrent index update
+    // cannot make old asset rows appear to cover a newly confirmed block.
+    const cursor = await this.db.pool.query<{ next_block: string }>(
+      'SELECT next_block FROM index_cursors WHERE channel=$1', [this.channel]);
+    const nextBlock = BigInt(cursor.rows[0]?.next_block ?? '0');
     const [assetRows, makers] = await Promise.all([
-      this.db.pool.query<{ body: Asset; block_number: string }>('SELECT body, block_number FROM asset_index ORDER BY block_number::numeric DESC, id ASC'),
+      // The code-to-asset binding is written at registration, including MES imports.
+      this.db.pool.query<{ body: Asset; block_number: string; registered_at: string | null; supply_parent: string | null; retest_pending: boolean }>(
+        `SELECT a.body, a.block_number, audit.body->>'at' AS registered_at,
+                NULLIF(supply.body->>'parentId', '') AS supply_parent,
+                (retest.state_key IS NOT NULL AND COALESCE(retest.body->>'completedTx', '') = '') AS retest_pending
+           FROM asset_index a
+           LEFT JOIN state_index registration ON registration.state_key = 'code:' || a.code
+             AND registration.body = to_jsonb(a.id)
+           LEFT JOIN state_index audit ON audit.state_key = 'audit:' || registration.tx_id
+           LEFT JOIN state_index supply ON $1::boolean AND supply.state_key = 'supply:' || a.id
+           LEFT JOIN state_index retest ON retest.state_key = 'retest:' || a.id || ':' || lpad(a.body->>'inspectionVersion', 20, '0')
+          ORDER BY registration.block_number DESC NULLS LAST, a.id`, [supplyVisible]),
       this.makerMap(),
     ]);
     const needle = filters.q?.trim().toLowerCase() ?? '';
@@ -213,6 +266,9 @@ export class OverviewService {
         ...projectBattery(r.body),
         makerName: makers.get(r.body.makerCode)?.name ?? r.body.makerCode,
         blockNumber: r.block_number,
+        registeredAt: r.registered_at,
+        retestPending: r.retest_pending,
+        ...(supplyVisible ? { supplyParentId: r.supply_parent } : {}),
       }))
       .filter(item => {
         if (filters.type && item.type !== filters.type) return false;
@@ -224,13 +280,22 @@ export class OverviewService {
         }
         return true;
       });
-    return { assets: items, total: items.length };
+    return { assets: items, total: items.length, indexedBlock: nextBlock > 0n ? (nextBlock - 1n).toString() : null };
   }
 
-  async batches() {
+  async batches(includeQuality = false) {
     const [batchRows, assetRows] = await Promise.all([
-      this.db.pool.query<{ body: { id: string; makerMSP: string; materialLotIds: string[]; simulation: boolean }; block_number: string; tx_id: string }>(
-        "SELECT body, block_number, tx_id FROM state_index WHERE state_key LIKE 'batch:%' ORDER BY block_number::numeric DESC",
+      this.db.pool.query<{
+        body: { id: string; makerMSP: string; materialLotIds: string[]; simulation: boolean };
+        block_number: string; tx_id: string; quality: string | null; version: string | null; retest_pending: boolean;
+      }>(
+        `SELECT b.body, b.block_number, b.tx_id, latest.body->>'result' AS quality,
+                latest.body->>'version' AS version,
+                (r.state_key IS NOT NULL AND COALESCE(r.body->>'completedTx','')='') AS retest_pending
+           FROM state_index b
+           LEFT JOIN state_index latest ON $1::boolean AND latest.state_key='batch-latest:' || (b.body->>'id')
+           LEFT JOIN state_index r ON r.state_key='retest:batch:' || (b.body->>'id') || ':' || lpad(latest.body->>'version',20,'0')
+          WHERE b.state_key LIKE 'batch:%' ORDER BY b.block_number::numeric DESC`, [includeQuality],
       ),
       this.db.pool.query<{ body: Asset }>("SELECT body FROM asset_index WHERE body->>'type' = 'CELL'"),
     ]);
@@ -248,6 +313,8 @@ export class OverviewService {
           ...row.body,
           blockNumber: row.block_number,
           txId: row.tx_id,
+          ...(includeQuality ? {inspectionVersion:Number(row.version ?? 0), quality:row.quality ?? 'NOT_TESTED',
+            retestPending:row.retest_pending} : {}),
           cellCount: cells.length,
           cells: cells.map(c => ({ id: c.id, code: c.code, chemistry: c.chemistry, model: c.model, state: c.state, quality: c.quality, parentId: c.parentId ?? null })),
         };
@@ -255,7 +322,11 @@ export class OverviewService {
     };
   }
 
-  async inspections() {
+  async investigationAudit(actor:AuthenticatedActor,id?:string) {
+    return investigationAudit(this.db,actor,this.identities,id);
+  }
+
+  async inspections(includeGlobalRisk=false) {
     const [measurementRows, reportRows, grantRows, riskRows, inspectionRows] = await Promise.all([
       this.db.pool.query<{ source_hash: string; asset_id: string; batch_id: string; body: Record<string, unknown>; created_at: Date }>(
         'SELECT source_hash, asset_id, batch_id, body, created_at FROM measurements ORDER BY created_at DESC LIMIT 120',
@@ -288,7 +359,10 @@ export class OverviewService {
       riskReady = Boolean(readiness.ready);
       if (riskReady && measurementRows.rows.length > 0) {
         const analyzed = await this.internal.post<{ results: Record<string, unknown>[] }>(this.riskUrl(), '/quality/analyze', {
-          measurements: measurementRows.rows.map(r => r.body),
+          measurements: measurementRows.rows.map(r => r.body), include_reference: true,
+        }).catch(error => {
+          if (error?.status !== 422) throw error;
+          return this.internal.post<{results: Record<string, unknown>[] }>(this.riskUrl(), '/quality/analyze', { measurements:measurementRows.rows.map(r => r.body) });
         });
         qualityAnalysis = analyzed.results;
       }
@@ -315,7 +389,7 @@ export class OverviewService {
         grants: grantsByReport.get(r.id) ?? [],
       })),
       inspections: inspectionRows.rows.map(r => ({ ...r.body, blockNumber: r.block_number })),
-      riskResults: riskRows.rows.map(r => ({
+      riskResults: (includeGlobalRisk ? riskRows.rows : []).map(r => ({
         id: r.id,
         requestId: r.request_id,
         assetId: r.asset_id,
@@ -326,50 +400,43 @@ export class OverviewService {
     };
   }
 
-  async transfers() {
+  async transfers(actor:AuthenticatedActor) {
     const [transferRows, assetRows] = await Promise.all([
       this.db.pool.query<{ body: Record<string, unknown> & { id: string; packId: string; state: string }; block_number: string; tx_id: string }>(
         "SELECT body, block_number, tx_id FROM state_index WHERE state_key LIKE 'transfer:%' ORDER BY block_number::numeric DESC",
       ),
-      this.db.pool.query<{ body: Asset }>("SELECT body FROM asset_index WHERE body->>'type' = 'PACK'"),
+      this.registeredPacks(),
     ]);
     const packMap = new Map(assetRows.rows.map(r => [r.body.id, projectBattery(r.body)]));
     return {
-      transfers: transferRows.rows.map(r => ({
+      transfers: transferRows.rows.filter(({body})=>(!actor.taskAsset || body.packId===actor.taskAsset) &&
+        (body.fromMSP===actor.identity.mspId || body.toMSP===actor.identity.mspId)).map(r => ({
         ...r.body,
         blockNumber: r.block_number,
         txId: r.tx_id,
         pack: packMap.get(r.body.packId) ?? null,
       })),
-      packs: [...packMap.values()],
+      packs: [...packMap.values()].filter(p=>p.holderMSP===actor.identity.mspId && (!actor.taskAsset || p.id===actor.taskAsset)),
     };
   }
 
-  async releases(actor: AuthenticatedActor) {
-    const [policy, releaseRows, candidateRows, previewRows, riskRows, packRows] = await Promise.all([
-      this.fabric.query<Record<string, unknown>>(actor.identity, 'policy'),
-      this.db.pool.query<{ body: Record<string, unknown>; block_number: string; tx_id: string; risk_review: unknown }>(
-        `SELECT s.body, s.block_number, s.tx_id, r.body->'review' AS risk_review
-         FROM state_index s
-         LEFT JOIN risk_results r ON r.id = s.body->'risk'->>'id'
-           AND r.request_id = s.body->>'id' AND r.asset_id = s.body->>'packId'
-           AND r.body->>'evidenceHash' = s.body->'risk'->>'evidenceHash'
-         WHERE s.state_key LIKE 'release:%' ORDER BY s.block_number::numeric DESC`,
-      ),
+  async policies(actor: AuthenticatedActor) {
+    const active = this.fabric.query<Record<string, unknown>>(actor.identity, 'policy');
+    // Business releases use the active policy but never expose governance records.
+    if (actor.workspace !== 'management' || !['admin', 'auditor'].includes(actor.identity.role)) {
+      return { currentPolicy: await active, candidates: [], previews: [] };
+    }
+    const [currentPolicy, candidateRows, previewRows] = await Promise.all([
+      active,
       this.db.pool.query<{ body: Record<string, unknown>; block_number: string; tx_id: string }>(
         "SELECT body, block_number, tx_id FROM state_index WHERE state_key LIKE 'policy-candidate:%' ORDER BY block_number::numeric DESC",
       ),
       this.db.pool.query<{ id: string; policy_hash: string; base_version: string; tests_hash: string; passed: boolean; report: Record<string, unknown>; created_at: Date }>(
         'SELECT id, policy_hash, base_version::text, tests_hash, passed, report, created_at FROM policy_previews ORDER BY created_at DESC LIMIT 20',
       ),
-      this.db.pool.query<{ id: string; request_id: string; asset_id: string; policy_version: string; body: Record<string, unknown>; created_at: Date }>(
-        'SELECT id, request_id, asset_id, policy_version::text, body, created_at FROM risk_results ORDER BY created_at DESC LIMIT 30',
-      ),
-      this.db.pool.query<{ body: Asset }>("SELECT body FROM asset_index WHERE body->>'type' = 'PACK' ORDER BY block_number::numeric DESC"),
     ]);
     return {
-      currentPolicy: policy,
-      releases: releaseRows.rows.map(r => ({ ...r.body, blockNumber: r.block_number, txId: r.tx_id, riskReview: r.risk_review })),
+      currentPolicy,
       candidates: candidateRows.rows.map(r => ({ ...r.body, blockNumber: r.block_number, txId: r.tx_id })),
       previews: previewRows.rows.map(r => ({
         id: r.id,
@@ -380,6 +447,61 @@ export class OverviewService {
         report: r.report,
         createdAt: r.created_at.toISOString(),
       })),
+    };
+  }
+
+  async releases(actor: AuthenticatedActor) {
+    if (actor.identity.role === 'approver') {
+      // The index locates candidates. An authoritative task read determines current access.
+      const ids = await this.db.pool.query<{id:string}>(`SELECT body->>'id' AS id FROM state_index
+        WHERE state_key LIKE 'release:%' AND body->>'state'='PENDING'
+        AND (body->'requiredOrgs') ? $1 AND (body->>'expiresAt')::timestamptz>now()
+        AND (body->'risk'->>'expiresAt')::timestamptz>now()
+        ORDER BY block_number::numeric DESC`, [actor.identity.mspId]);
+      const policy = await this.fabric.query<Record<string,unknown>>(actor.identity,'policy');
+      const releases = [];
+      for (const {id} of ids.rows) {
+        const release = await this.fabric.query<{id:string; packId:string; requiredOrgs:string[]; state:string;
+          expiresAt:string; risk:{expiresAt:string}; policyVersion:number}>(actor.identity,'release',id);
+        if (release.requiredOrgs.includes(actor.identity.mspId) && release.state === 'PENDING' &&
+            Date.parse(release.expiresAt) > Date.now() && Date.parse(release.risk.expiresAt) > Date.now() &&
+            release.policyVersion === policy.version) releases.push(release);
+      }
+      return {currentPolicy:policy, releases, candidates:[], previews:[], riskResults:[], packs:[]};
+    }
+    const [policies, releaseRows, riskRows, packRows] = await Promise.all([
+      this.policies(actor),
+      this.db.pool.query<{ body: Record<string, unknown>; block_number: string; tx_id: string; risk_review: unknown }>(
+        `SELECT s.body, s.block_number, s.tx_id, r.body->'review' AS risk_review
+         FROM state_index s
+         LEFT JOIN risk_results r ON r.id = s.body->'risk'->>'id'
+           AND r.request_id = s.body->>'id' AND r.asset_id = s.body->>'packId'
+           AND r.body->>'evidenceHash' = s.body->'risk'->>'evidenceHash'
+         WHERE s.state_key LIKE 'release:%' ORDER BY s.block_number::numeric DESC`,
+      ),
+      actor.workspace === 'management' && actor.identity.role === 'admin'
+        ? this.db.pool.query<{ id: string; request_id: string; asset_id: string; policy_version: string; body: Record<string, unknown>; created_at: Date }>(
+          'SELECT id, request_id, asset_id, policy_version::text, body, created_at FROM risk_results ORDER BY created_at DESC LIMIT 30',
+        ) : { rows: [] },
+      this.registeredPacks(),
+    ]);
+    const [allAssets, reports, retests] = await Promise.all([
+      this.db.pool.query<{body:Asset}>('SELECT body FROM asset_index'),
+      this.db.pool.query<{state_key:string; body:{result:string;version:number}}>("SELECT state_key,body FROM state_index WHERE state_key LIKE 'batch-latest:%'"),
+      this.db.pool.query<{body:{subject:string;version:number}}>("SELECT body FROM state_index WHERE state_key LIKE 'retest:%' AND COALESCE(body->>'completedTx','')=''"),
+    ]);
+    const assetsById = new Map(allAssets.rows.map(r => [r.body.id,r.body]));
+    const batchReports = new Map(reports.rows.map(r => [r.state_key.slice('batch-latest:'.length), r.body]));
+    const pendingRetests = new Set(retests.rows.map(r => r.body.subject + ':' + r.body.version));
+    const now = Date.now();
+    const activePacks = new Set(releaseRows.rows
+      .filter(r => isActivePendingRelease(r.body, now, policies.currentPolicy.version))
+      .map(r => String(r.body.packId)));
+    return {
+      currentPolicy: policies.currentPolicy,
+      releases: releaseRows.rows.map(r => ({ ...r.body, blockNumber: r.block_number, txId: r.tx_id, riskReview: r.risk_review })),
+      candidates: policies.candidates,
+      previews: policies.previews,
       riskResults: riskRows.rows.map(r => ({
         id: r.id,
         requestId: r.request_id,
@@ -388,11 +510,24 @@ export class OverviewService {
         createdAt: r.created_at.toISOString(),
         ...r.body,
       })),
-      packs: packRows.rows.map(r => projectBattery(r.body)),
+      packs: packRows.rows.map(({body}) => {
+        const assessment = releaseAssessment(body,assetsById,batchReports,pendingRetests,activePacks);
+        const showReasons = actor.workspace==='business' && actor.identity.role==='release' &&
+          actor.identity.mspId==='PackOrgMSP' && body.holderMSP===actor.identity.mspId && !actor.taskAsset;
+        return {...projectBattery(body), releaseBlockers:assessment.releaseBlockers,
+          ...(showReasons ? {releaseIssues:assessment.releaseIssues,
+            retestPending:pendingRetests.has(body.id+':'+body.inspectionVersion)} : {})};
+      }),
     };
   }
 
+  async captureCorrectionNotes(actor:AuthenticatedActor,requestId:string,notes:z.infer<typeof correctionNotes>) {
+    return saveCorrectionNotes(this.db,actor,requestId,notes);
+  }
+
   async audit(actor: AuthenticatedActor, batch?: string) {
+    const orgActors=this.identities.filter(i=>i.mspId===actor.identity.mspId)
+      .map(i=>sha256(i.mspId+':'+i.clientFingerprint));
     const [txRows, logRows, batchRows] = await Promise.all([
       this.db.pool.query<{
         request_id: string; stage: string; tx_id: string | null; block_number: string | null;
@@ -400,14 +535,14 @@ export class OverviewService {
       }>(
         `SELECT request_id, stage, tx_id, block_number::text, error_code,
                 command->>'action' AS action, command->'data'->>'id' AS resource_id, created_at, updated_at
-         FROM transaction_requests ORDER BY updated_at DESC LIMIT 80`,
+         FROM transaction_requests WHERE actor_hash=ANY($1::text[]) ORDER BY updated_at DESC LIMIT 80`, [orgActors],
       ),
       this.db.pool.query<{
         id: string; actor_hash: string; request_id: string | null; action: string; outcome: string;
         evidence_hash: string; signature_version: number; audit_batch_id: string | null; anchored_tx_id: string | null; created_at: Date;
       }>(
         `SELECT id::text, actor_hash, request_id, action, outcome, evidence_hash, signature_version, audit_batch_id, anchored_tx_id, created_at
-         FROM security_logs ORDER BY id DESC LIMIT 100`,
+         FROM security_logs WHERE actor_hash=ANY($1::text[]) ORDER BY id DESC LIMIT 100`, [orgActors],
       ),
       this.db.pool.query<{ id: string; first_log_id: string; last_log_id: string; count: number; digest: string; tx_id: string | null; created_at: Date;
         signer_msp: string | null; block_number: string | null; stage: string | null }>(
@@ -416,14 +551,15 @@ export class OverviewService {
          FROM audit_batches b
          LEFT JOIN state_index a ON a.state_key='security-audit:' || b.id AND a.tx_id=b.tx_id AND a.body->>'digest'=b.digest
          LEFT JOIN state_index e ON e.state_key='audit:' || a.tx_id AND e.tx_id=a.tx_id AND e.body->>'action'='AnchorAudit'
-         LEFT JOIN transaction_requests t ON t.request_id=b.id AND t.tx_id=a.tx_id AND t.block_number=a.block_number
-         WHERE ($1::text IS NULL OR b.id=$1) ORDER BY b.created_at DESC LIMIT 30`, [batch ?? null],
+         LEFT JOIN transaction_requests t ON t.request_id IN (b.id,b.id || '-retry') AND t.tx_id=a.tx_id AND t.block_number=a.block_number
+         WHERE ($1::text IS NULL OR b.id=$1) AND EXISTS (SELECT 1 FROM security_logs l WHERE l.audit_batch_id=b.id AND l.actor_hash=ANY($2::text[])) ORDER BY b.created_at DESC LIMIT 30`, [batch ?? null,orgActors],
       ),
     ]);
 
     let ledgerAudits: unknown[] = [];
     if (actor.identity.role === 'auditor') {
-      ledgerAudits = await this.fabric.query<unknown[]>(actor.identity, 'audit');
+      const ledger = await this.fabric.query<{actorMSP?:string}[]>(actor.identity, 'audit');
+      ledgerAudits = ledger.filter(record=>record.actorMSP===actor.identity.mspId);
     }
 
     return {
@@ -462,6 +598,7 @@ export class OverviewService {
         txId: r.tx_id,
         createdAt: r.created_at.toISOString(),
       })),
+      corrections: actor.workspace==='management' && actor.identity.role==='auditor' ? await readCorrectionInbox(this.db,actor) : [],
       auditorRoleActive: actor.identity.role === 'auditor',
       ledgerAudits,
     };

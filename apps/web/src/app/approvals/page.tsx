@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import Link from 'next/link';
 import {
   CheckCircle2,
   ClipboardCheck,
@@ -9,9 +8,11 @@ import {
   RefreshCw,
   ShieldAlert,
 } from 'lucide-react';
+import { scanRequestId } from '@/lib/scan-request-id';
+import { submitWithReceipt } from '@/lib/commands';
+import { useCommandReceipt } from '@/lib/use-command-receipt';
 import { useIdentity } from '@/components/IdentityProvider';
 import {
-  EmptyState,
   HashChip,
   OrgBadge,
   OverviewLoadNotice,
@@ -19,21 +20,12 @@ import {
   QualityBadge,
   SectionHeader,
   TxResultBanner,
-  type CommandResultState,
 } from '@/components/Badges';
-import { PaginationBar, SlideDrawer } from '@/components/Visuals';
-import { ApprovalRingProgress, WindowCountdownBar } from '@/components/DataCharts';
-import { formatDateTime, type BatteryAssetView } from '@/lib/types';
+import { PagedRecords, PaginationBar, SlideDrawer } from '@/components/Visuals';
+import { ApprovalRingProgress, WindowCountdownBar } from './ApprovalProgress';
+import { formatDateTime, orgName, type BatteryAssetView, type PolicyData } from '@/lib/types';
+import { useListMotion } from '@/components/useListMotion';
 import { useOverview } from '@/lib/use-overview';
-
-interface PolicyData {
-  version: number;
-  requiredOrgs: string[];
-  highRiskOrgs: string[];
-  maxRiskSeconds: number;
-  releaseSeconds: number;
-  simulationOnly: boolean;
-}
 
 interface ReleaseRecord {
   id: string;
@@ -57,10 +49,51 @@ interface ReleaseRecord {
   txId: string;
 }
 
-function releaseState(release: ReleaseRecord, now: number) {
-  return release.state === 'PENDING' &&
-    (Date.parse(release.expiresAt) <= now || Date.parse(release.risk?.expiresAt) <= now)
-    ? 'EXPIRED' : release.state;
+function releaseTask(rel: ReleaseRecord, policyVersion: number) {
+  const application = Date.parse(rel.expiresAt);
+  const risk = Date.parse(rel.risk?.expiresAt);
+  const deadline = Math.min(application, risk);
+  const signatures = new Map(rel.approvals.map(a => [a.msp, a]));
+  let state = rel.state;
+  if (state === 'PENDING' && !Number.isFinite(deadline)) state = 'UNCONFIRMED';
+  if (state === 'PENDING' && rel.policyVersion !== policyVersion) state = 'STALE_APPROVAL';
+  return {
+    ...rel, deadline, riskFirst: risk < application, signatures, state,
+    missing: rel.requiredOrgs.filter(org => !signatures.has(org)),
+  };
+}
+type ReleaseTask = ReturnType<typeof releaseTask>;
+
+function SignatureList({rel}: {rel:ReleaseTask}) {
+  return (
+    <div className="approval-signatures">
+      {rel.requiredOrgs.map(org => {
+        const sig = rel.signatures.get(org);
+        return (
+          <div
+            key={org} data-signed={!!sig}
+          >
+            {sig ? <CheckCircle2 size={17} aria-label="已审批"/> : <span className="await-signature"/>}
+            <div>
+              <strong title={org}>{orgName(org)}</strong>
+              <span>{sig ? formatDateTime(sig.at) : rel.state === 'EXPIRED' ? '过期未签' : rel.state === 'PENDING' ? '待审批' : '未见签章'}</span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function statusLabel(state:string) {
+  switch (state) {
+    case 'COMPLETED': return '已批准放行';
+    case 'EXPIRED': return '已过期';
+    case 'PENDING': return '待联合审批';
+    case 'UNCONFIRMED': return '有效期待核对';
+    case 'STALE_APPROVAL': return '策略已变更';
+    default: return '状态待核对';
+  }
 }
 
 const RISK_RULE_LABELS: Record<string, string> = {
@@ -76,133 +109,262 @@ const RISK_RULE_LABELS: Record<string, string> = {
   CYCLIC_APPROVAL_RELATIONSHIP: '近期跨组织审批形成闭环',
 };
 
+interface ReleaseIssue {
+  kind: 'BATCH' | BatteryAssetView['type'];
+  subject: string;
+  reason: string;
+}
+type ReleasePack = BatteryAssetView & {releaseBlockers:string[]; releaseIssues?: ReleaseIssue[]};
+
+const issueKinds = { BATCH:'批次', CELL:'电芯', MODULE:'模组', PACK:'电池包' };
+
+function PackReadiness({pack}:{pack:ReleasePack}) {
+  const reasons = pack.releaseBlockers;
+  const items = pack.releaseIssues ?? [];
+  const retry = reasons.some(reason => reason.includes('复检'));
+  const assembly = reasons.some(reason => reason.includes('装配') || reason === '缺少电芯');
+  const detail = items.filter(item => item.subject && issueKinds[item.kind] && reasons.includes(item.reason));
+  const other = reasons.filter(reason => !detail.some(item => item.reason === reason));
+  const groups = new Map<string, {kind:ReleaseIssue['kind']; subject:string; reasons:string[]}>();
+  for (const {kind, subject, reason} of detail) {
+    const key = kind+':'+subject;
+    const row = groups.get(key) ?? {kind, subject, reasons:[]};
+    if (!row.reasons.includes(reason)) row.reasons.push(reason);
+    groups.set(key, row);
+  }
+  const hints = [];
+  if (assembly) hints.push('请装配员核对组件');
+  if (retry) hints.push('请检测员处理待签发的复检');
+  if (other.some(reason => reason.includes('质检')) ||
+      [...groups.values()].some(row => row.reasons.some(r => r.includes('质检')) && !row.reasons.some(r => r.includes('复检'))))
+    hints.push('请检测机构核对未通过的报告');
+  return <li className="grid min-w-0 gap-1 py-3 sm:grid-cols-[minmax(0,30%)_minmax(0,1fr)] sm:gap-4">
+    <strong className="break-all font-mono">{pack.id}</strong>
+    <div className="min-w-0 space-y-1">
+      {!!other.length && <p className="text-ink">{other.join('、')}</p>}
+      {detail.length > 0 && <PagedRecords items={[...groups.values()]} size={4} label={pack.id + ' 原因分页'}>
+        {rows => <ul className="text-sm text-ink-secondary">{rows.map(item => (
+          <li key={item.kind+':'+item.subject} className="grid grid-cols-[3.5em_minmax(0,1fr)] items-baseline gap-x-2 py-1 sm:grid-cols-[4em_minmax(0,1fr)_minmax(0,1fr)]">
+            <span className="font-semibold">{issueKinds[item.kind]}</span>
+            <span className="mono break-all">{item.subject}</span>
+            <span className="col-start-2 text-ink sm:col-start-auto">{item.reasons.join('、')}</span>
+          </li>
+        ))}</ul>}
+      </PagedRecords>}
+      {!!hints.length && <p className="text-sm text-teal">{hints.join('，')}</p>}
+    </div>
+  </li>;
+}
+
 interface ApprovalsPayload {
   currentPolicy: PolicyData;
   releases: ReleaseRecord[];
-  packs: BatteryAssetView[];
+  packs: ReleasePack[];
+}
+
+interface RiskFindings {
+  measurements:{assetId:string; modelVersion:string; score:number|null; reasons:string[]}[];
+  operationRules:string[]; missingRecords:string[];
+}
+
+function FindingSummary({findings}: {findings: RiskFindings}) {
+  return <div className="space-y-2 p-3">
+    <p>已有关联量测 {findings.measurements.length} 颗 · 整条记录缺失 {findings.missingRecords.length} 颗</p>
+    {findings.measurements.map(m => <div key={m.assetId} className="border-l-2 border-teal/40 pl-2">
+      <strong className="break-all font-mono">{m.assetId}</strong> · {m.modelVersion} · 模型分数 {m.score?.toFixed(4) ?? '无分数'}
+      <div>{m.reasons.map(reason => RISK_RULE_LABELS[reason] ?? reason).join('、') || '无复核标记'}</div>
+    </div>)}
+    {findings.missingRecords.length > 0 && <p>与快照比对缺测 · {findings.missingRecords.join('、')}</p>}
+    <p>同期机构行为 · {findings.operationRules.map(r => RISK_RULE_LABELS[r] ?? r).join('、') || '未命中'}</p>
+  </div>;
+}
+
+const QUALITY_ISSUES: Record<string,string> = {INSPECTION:'最新质检未通过', EMPTY_ASSEMBLY:'装配为空', NO_CELLS:'缺少电芯',
+  TERMINAL:'组件已退役或已处理', RETEST_PENDING:'有待完成复检', BATCH_QUALITY:'批次质检未通过'};
+
+interface Verification {
+  releaseWindowOpen:boolean; packReady:boolean; policyOrgsMatch:boolean;
+  issuedFindings: RiskFindings|null; currentAnalysis: RiskFindings|null;
+  qualityIssues:{subject:string; code:string}[]|null;
+  checkedAt: string; evidenceDigest: string; signature: string; sameSnapshot: boolean;
+  samePolicy: boolean; boundToRequest: boolean; validTime: boolean; missingOrgs: string[];
+  components: { id: string; type: string; quality: string; inspectionVersion: number }[];
+}
+
+// This panel belongs to one verified snapshot. A fresh review unmounts it,
+// so a late comparison cannot be displayed against different evidence.
+function CurrentAnalysis({url, available}: {url:string; available:boolean}) {
+  const [result, setResult] = useState<Verification | 'loading' | 'error' | null>(null);
+  async function compare() {
+    if (!available || result === 'loading') return;
+    setResult('loading');
+    try {
+      const response = await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:'{}'});
+      if (!response.ok) throw new Error('REANALYSIS_FAILED');
+      setResult(await response.json());
+    } catch { setResult('error'); }
+  }
+  return <>
+    {available && <button type="button" className="my-3 rounded border px-3 py-2 text-brand" disabled={result === 'loading'}
+      onClick={compare}>{result === 'loading' ? '正在核对最新量测与行为…' : '用当前数据重新分析'}</button>}
+    {result === 'error' && <p role="alert">当前数据重新分析失败，请刷新核对申请权限与风控服务。</p>}
+    {typeof result === 'object' && result?.currentAnalysis && <details open className="work-disclosure">
+      <summary>当前重新分析 · {formatDateTime(result.checkedAt)}</summary>
+      <FindingSummary findings={result.currentAnalysis}/><p>本次读取不签发风险凭证。</p></details>}
+  </>;
+}
+
+function ReleaseVerification({releaseId, actor}: {releaseId: string; actor: string}) {
+  const url = '/api/bff/releases?review=' + encodeURIComponent(releaseId);
+  const {data, error, loading, load} = useOverview<Verification>(url,actor);
+  if (error === 403) return <p role="status" className="text-sm text-ink-secondary">
+    核验范围已变化，以下为申请时留存的依据。
+  </p>;
+  return <section className="rounded-xl border border-teal/30 bg-white p-4">
+    <div className="flex items-center justify-between"><h3 className="text-base font-semibold">放行证据核验</h3>
+      <button type="button" disabled={loading} onClick={load}>重新核验</button></div>
+    {loading ? <p role="status">正在读取账本与签发记录…</p> : error !== null ?
+      <p role="alert">证据读取失败，请重试。</p> : data &&
+      <><p className="mt-2 text-ink-secondary">{formatDateTime(data.checkedAt)} · 当前账本</p>
+        <dl className="my-3 grid grid-cols-2 gap-2">
+          <dt>签名（按当前受信密钥）</dt><dd>{data.signature === 'verified' ? '已验真' : '未通过'}</dd>
+          <dt>签发时原始证据</dt><dd>{data.evidenceDigest === 'verified' ? '哈希复算一致' : data.evidenceDigest === 'unavailable' ? '旧记录缺原包' : '摘要不一致'}</dd>
+          <dt>申请与资产绑定</dt><dd>{data.boundToRequest ? '相符' : '不符'}</dd>
+          <dt>签发快照与当前组件</dt><dd>{data.sameSnapshot ? '一致' : '已变化'}</dd>
+          <dt>申请窗口</dt><dd>{data.releaseWindowOpen ? '可受理' : '已结束或已过期'}</dd>
+          <dt>PACK 持有方与生命周期</dt><dd>{data.packReady ? '符合放行前提' : '当前不满足放行前提'}</dd>
+          <dt>必需审批机构与当前策略</dt><dd>{data.policyOrgsMatch ? '一致' : '需重新核对'}</dd>
+          <dt>安全策略</dt><dd>{data.samePolicy ? '同一版本' : '版本已变化'}</dd>
+          <dt>风险凭证时效</dt><dd>{data.validTime ? '有效期内' : '不在有效期内'}</dd>
+        </dl>
+        <div className="mb-3 rounded-lg bg-slate-50 p-3">
+          <strong>当前质量门禁预检</strong>
+          <p>{data.qualityIssues === null ? '申请范围已变化，详情不可读' : data.qualityIssues.length ? '存在质量阻断' : '当前检查未发现阻断'}</p>
+          {data.qualityIssues?.map(i => <p key={i.subject+i.code}>{i.subject} · {QUALITY_ISSUES[i.code] ?? i.code}</p>)}
+        </div>
+        <details className="work-disclosure"><summary>签发时的量测与行为依据</summary>{data.issuedFindings ?
+          <FindingSummary findings={data.issuedFindings}/> : <p>缺少可核验的原始证据，或签发快照未匹配。</p>}</details>
+        <CurrentAnalysis url={url} available={data.sameSnapshot && data.samePolicy}/>
+        <p>尚缺审批 · {data.missingOrgs.join('、') || '机构已齐'}</p>
+        <details className="work-disclosure mt-2"><summary>当前组件及质检版本（{data.components.length}）</summary>
+          <PagedRecords items={data.components} label="放行组件分页">
+            {items => items.map(a => <p key={a.id} className="mt-1 break-all font-mono">{a.id} · {a.quality} · v{a.inspectionVersion}</p>)}
+          </PagedRecords></details></>}
+  </section>;
 }
 
 export default function ApprovalsPage() {
   const { actor, switching } = useIdentity();
   const { data, loading, error, load } = useOverview<ApprovalsPayload>('/api/bff/releases', switching ? undefined : actor?.name);
   const [now, setNow] = useState(() => Date.now());
+  const releaseRows = useListMotion<HTMLDivElement>();
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'COMPLETED' | 'EXPIRED'>('ALL');
   const [page, setPage] = useState(1);
   const pageSize = 5;
   const [preferredPackId, setPreferredPackId] = useState('');
-  const selectedPackId = data?.packs.find(pack => pack.id === preferredPackId)?.id
-    ?? data?.packs.find(pack => pack.state === 'ASSEMBLED')?.id ?? data?.packs[0]?.id ?? '';
+  const eligible = (data?.packs ?? []).filter(p => p.holderMSP === actor?.mspId && p.state === 'ASSEMBLED' && p.releaseBlockers?.length === 0);
+  const blockedPacks = (data?.packs ?? []).filter(p => p.holderMSP === actor?.mspId &&
+    ['ASSEMBLED','REGISTERED'].includes(p.state) && p.releaseBlockers?.length &&
+    !p.releaseBlockers.includes('已有有效审批申请'))
+    .sort((a,b) => Number(b.state === 'ASSEMBLED') - Number(a.state === 'ASSEMBLED'));
+  const selectedPackId = (preferredPackId ? eligible.find(p => p.id === preferredPackId) : eligible[0])?.id ?? '';
   const [drawerReleaseId, setDrawerReleaseId] = useState<string | null>(null);
-  const drawerRelease = data?.releases.find(release => release.id === drawerReleaseId);
-  const [busy, setBusy] = useState(false);
-  const [banner, setBanner] = useState<CommandResultState | null>(null);
+  const tasks = React.useMemo(() => data?.releases
+    .filter(r => actor?.role === 'release' || (actor?.role === 'approver' && r.requiredOrgs.includes(actor.mspId)))
+    .map(rel => releaseTask(rel, data.currentPolicy.version)) ?? [], [actor, data]);
+  const allReleases = tasks.map(task => task.state === 'PENDING' && task.deadline <= now
+    ? {...task, state:'EXPIRED'} : task);
+  const drawerRelease = allReleases.find(release => release.id === drawerReleaseId);
+  const releaseRole = actor?.role === 'release' && actor.mspId === 'PackOrgMSP';
+  const command = useCommandReceipt({ data, load, unavailable: loading || switching || error !== null });
+  const { busy, blocked: unavailable, refresh } = command;
 
-  useEffect(() => {
-    if (!data?.releases.some(release => release.state === 'PENDING')) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [data]);
-
-  async function requestRelease(e: React.FormEvent) {
+  function requestRelease(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedPackId || busy || loading || error !== null) return;
-    setBusy(true);
-    setBanner(null);
-    try {
-      const id = `ui-rel-${Date.now().toString(36)}`;
-      const res = await fetch('/api/bff/release-request', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id, packId: selectedPackId }),
-      });
-      const json = await res.json();
-      if (json.completed) {
-        setBanner({
-          ok: true,
-          title: `放行申请 ${id} 已上链创建，并绑定服务端签名风险凭证`,
-          requestId: json.requestId,
-          txId: json.txId,
-          stage: json.stage,
-          blockNumber: json.blockNumber,
-        });
-        await load();
-      } else {
-        setBanner({
-          ok: false,
-          title: `放行申请被拦截（当前身份: ${actor?.name ?? '—'}）`,
-          requestId: json.requestId,
-          stage: json.stage ?? 'rejected',
-          errorCode: json.errorCode ?? json.code ?? 'FORBIDDEN',
-        });
-      }
-    } finally {
-      setBusy(false);
-    }
+    if (!selectedPackId || unavailable || !releaseRole) return;
+    const id = `ui-rel-${scanRequestId()}`;
+    return command.submit(() => submitWithReceipt('release-request', actor, {id, packId: selectedPackId}, {
+      success: `放行申请 ${id} 已上链创建，并绑定服务端签名风险凭证`,
+      failure: '放行申请未完成，请核对审批记录。',
+      forbidden: '当前岗位无权申请放行',
+    }), { visible: fresh => fresh.releases.some(row => row.id === id) });
   }
 
-  async function releaseAction(resource: 'release-approvals' | 'release-finalizations', release: ReleaseRecord, attemptedAt: number) {
-    if (busy || loading || error !== null || releaseState(release, attemptedAt) !== 'PENDING') return;
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await fetch(`/api/bff/commands/${resource}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ data: { id: release.id } }),
-      });
-      const json = await res.json();
-      if (json.completed) {
-        setBanner({
-          ok: true,
-          title: resource === 'release-approvals' ? `已代表 ${actor?.mspId} 签署批准` : `电池包最终放行完成`,
-          requestId: json.requestId,
-          txId: json.txId,
-          stage: json.stage,
-          blockNumber: json.blockNumber,
-          nextHref: resource === 'release-finalizations' ? '/transfers' : undefined,
-          nextLabel: resource === 'release-finalizations' ? '前往发起跨企业交接' : undefined,
-        });
-        await load();
-      } else {
-        setBanner({
-          ok: false,
-          title: `联合审批/放行操作被拒绝（当前身份: ${actor?.name ?? '—'}）`,
-          requestId: json.requestId,
-          stage: json.stage ?? 'rejected',
-          errorCode: json.errorCode ?? json.code ?? 'REJECTED',
-        });
-      }
-    } finally {
-      setBusy(false);
-    }
+  function releaseAction(resource: 'release-approvals' | 'release-finalizations', release: ReleaseTask, attemptedAt: number) {
+    if (!actor || unavailable || release.state !== 'PENDING' || !(release.deadline > attemptedAt)) return;
+    if (resource === 'release-approvals' ? !mayApprove(release) : !mayFinalize(release)) return;
+    const releasedCode = resource === 'release-finalizations' ? packMap.get(release.packId)?.code : undefined;
+    return command.submit(() => submitWithReceipt(`commands/${resource}`, actor, {data: {id: release.id}}, {
+      success: resource === 'release-approvals' ? `已代表 ${actor.mspId} 签署批准` : `${release.packId} 已放行，下一步由 PACK 企业的运维岗登记装车`,
+      failure: '审批或放行未完成，请核对审批记录。',
+      forbidden: '当前岗位无权执行该操作',
+    }), {
+      nextHref: releasedCode ? `/identity?code=${encodeURIComponent(releasedCode)}` : undefined,
+      nextLabel: releasedCode ? '查看已放行 PACK 的生命周期档案' : undefined,
+      visible: fresh => {
+        const row = fresh.releases.find(r => r.id === release.id);
+        return !row || row.state !== 'PENDING' ||
+          (resource === 'release-approvals' && row.approvals.some(a => a.msp === actor.mspId));
+      },
+    });
   }
 
-  const allReleases = data?.releases ?? [];
-  const filteredReleases = allReleases.filter(r => statusFilter === 'ALL' || releaseState(r, now) === statusFilter);
+  // Keep history accessible without pushing current tasks onto a later page.
+  const completedPacks = new Set(allReleases.filter(r => r.state === 'COMPLETED').map(r => r.packId));
+  const filteredReleases = allReleases.filter(r => statusFilter === 'ALL' || r.state === statusFilter)
+    .sort((a,b) => Number(b.state === 'PENDING') - Number(a.state === 'PENDING'));
   const totalPages = Math.max(1, Math.ceil(filteredReleases.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const pagedReleases = filteredReleases.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const packMap = new Map((data?.packs ?? []).map(p => [p.id, p]));
-  const pendingCount = allReleases.filter(r => releaseState(r, now) === 'PENDING').length;
+  function mayApprove(release: ReleaseTask) {
+    return actor?.role === 'approver' && release.missing.includes(actor.mspId);
+  }
+  function finalizationIssue(release: ReleaseTask) {
+    const pack = packMap.get(release.packId);
+    if (!pack || !Array.isArray(pack.releaseBlockers)) return '请刷新核对当前放行条件';
+    // The pending request blocks a second application, but not its own finalization.
+    return pack.releaseBlockers.filter(reason => reason !== '已有有效审批申请').join('、');
+  }
+  function mayFinalize(release: ReleaseTask) {
+    const pack = packMap.get(release.packId);
+    return releaseRole && release.requiredOrgs.length > 0 && !release.missing.length &&
+      pack?.holderMSP === 'PackOrgMSP' && pack.state === 'ASSEMBLED' &&
+      pack.quality === 'QC_PASSED' && !pack.retestPending && !finalizationIssue(release);
+  }
+  const drawerPack = drawerRelease && packMap.get(drawerRelease.packId);
+  // Approvers receive only assigned tasks, not the PACK inventory. The API rechecks custody.
+  const canReview = drawerRelease && actor && (
+    (releaseRole && drawerPack?.holderMSP === actor.mspId) ||
+    (actor.role === 'approver' && drawerRelease.requiredOrgs.includes(actor.mspId) &&
+      drawerRelease.state === 'PENDING')
+  );
+  const pending = allReleases.filter(r => r.state === 'PENDING');
+  const pendingCount = pending.length;
+  const waitingForUs = pending.filter(r => actor && r.missing.includes(actor.mspId)).length;
+  // A hidden countdown only needs to wake up at the next actual expiry.
+  let nextTick = pagedReleases.some(r => r.state === 'PENDING') ? now + 1000 : Infinity;
+  for (const r of pending) nextTick = Math.min(nextTick, r.deadline);
+  useEffect(() => {
+    if (!Number.isFinite(nextTick)) return;
+    const delay = Math.min(nextTick, now + 2_147_483_647) - Date.now();
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(1, delay));
+    return () => clearTimeout(timer);
+  }, [nextTick, now]);
+
   const completedCount = allReleases.filter(r => r.state === 'COMPLETED').length;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <PageBanner
-        title="多组织联合审批中心"
+        title="联合审批"
         right={
           <div className="flex items-center gap-2">
-            <Link
-              href="/policies"
-              className="rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500"
-            >
-              策略管理 {data ? `(v${data.currentPolicy.version})` : ''} →
-            </Link>
             <button
-              onClick={() => void load()}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1e3a5c] bg-[#0B192C] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#17324f]"
+              onClick={refresh}
+              disabled={loading || busy}
+              className="work-secondary"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               刷新
@@ -211,49 +373,87 @@ export default function ApprovalsPage() {
         }
       />
 
-      <OverviewLoadNotice loading={loading} error={error} hasData={Boolean(data)} onRetry={() => void load()} />
+      <OverviewLoadNotice loading={loading} error={error} hasData={Boolean(data)} onRetry={refresh} />
       {data && <>
-      {/* 顶部统计 */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <div className="card-surface p-4">
-          <div className="text-[11px] text-[#64748B]">放行申请总数</div>
-          <div className="mono mt-1 text-2xl font-bold text-[#10243A]">{allReleases.length}</div>
+      <section className="card-surface approval-summary">
+        <div>
+          <h2>{pendingCount ? '待会签申请 ' + pendingCount + ' 笔' : '当前无待会签申请'}</h2>
+          {actor?.role === 'approver' && pendingCount>0 && <p>其中 {waitingForUs} 笔待本机构审批</p>}
         </div>
-        <div className="card-surface p-4">
-          <div className="text-[11px] text-[#64748B]">待联合审批 (PENDING)</div>
-          <div className="mono mt-1 text-2xl font-bold text-[#D99A2B]">{pendingCount}</div>
-        </div>
-        <div className="card-surface p-4">
-          <div className="text-[11px] text-[#64748B]">已批准放行 (COMPLETED)</div>
-          <div className="mono mt-1 text-2xl font-bold text-[#159B76]">{completedCount}</div>
-        </div>
-        <div className="card-surface p-4">
-          <div className="text-[11px] text-[#64748B]">当前生效策略版本</div>
-          <div className="mono mt-1 text-2xl font-bold text-[#2563EB]">v{data?.currentPolicy.version ?? '—'}</div>
-        </div>
-      </div>
+        <dl>
+          <div><dt>可见申请</dt><dd>{allReleases.length}</dd></div>
+          <div><dt>已放行</dt><dd>{completedCount}</dd></div>
+          <div><dt>生效策略</dt><dd>v{data.currentPolicy.version}</dd></div>
+        </dl>
+        {allReleases.length > 0 && <details className="work-disclosure release-policy">
+          <summary>查看会签机构与放行条件</summary>
+          <div className="flex flex-wrap items-center gap-2 py-2">
+            <span>常规会签</span>{data.currentPolicy.requiredOrgs.map(o => <OrgBadge key={o} mspId={o}/>)}
+          </div>
+          <p className="mb-3">高风险追加复核由{data.currentPolicy.highRiskOrgs.filter(o=>!data.currentPolicy.requiredOrgs.includes(o)).map(orgName).join('、') || '原会签机构'}负责。放行前还需核对电芯最新质检结果。</p>
+        </details>}
+      </section>
+      <TxResultBanner {...command.banner} />
 
-      {banner && <TxResultBanner result={banner} onClose={() => setBanner(null)} />}
+      {releaseRole && !eligible.length && !blockedPacks.length && !pendingCount &&
+        <p className="card-surface p-4 text-sm text-ink-secondary">当前没有由本企业持有、可发起放行的电池包。请先核对装配和交接记录。</p>}
+      {releaseRole && (eligible.length > 0 || blockedPacks.length > 0) && (
+        <details className="task-compose work-disclosure card-surface" open={!eligible.length}>
+          <summary><span>{eligible.length ? '发起 PACK 放行申请' : '核对放行条件'}</span>
+            <small>{eligible.length ? eligible.length+' 个电池包可申请' : '暂无可申请的电池包，可查看原因'}</small></summary>
+          <form onSubmit={requestRelease} className="release-form">
+            {eligible.length > 0 && <><div>
+              <label htmlFor="release-pack" className="mb-1 block font-semibold text-ink-secondary">选择电池包</label>
+              <select id="release-pack" disabled={busy || loading}
+                value={selectedPackId}
+                onChange={e => setPreferredPackId(e.target.value)}
+                className="mono w-full rounded-lg border border-[#dce4ee] bg-white px-3 py-2 text-xs"
+              >
+                {!selectedPackId && <option value="" disabled>{eligible.length ? '请重新选择可放行的电池包' : '暂无满足条件的 PACK'}</option>}
+                {eligible.map(p => (
+                  <option key={p.id} value={p.id}>{p.id} · 已装配 · 质检合格</option>
+                ))}
+              </select>
+            </div>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
-        {/* 左：放行申请与审批矩阵列表 */}
-        <div className="card-surface p-5 lg:col-span-8">
+            <button
+              type="submit"
+              disabled={unavailable || !selectedPackId}
+              title={selectedPackId ? '提交放行申请' : '仅已装配 (ASSEMBLED) 状态的电池包可发起放行'}
+              className="work-primary w-full"
+            >
+              {busy ? '风控评估与链码提交中...' : selectedPackId ? '签发凭证并提交申请' : '所选电池包当前状态不可放行'}
+            </button></>}
+            {blockedPacks.length > 0 && (
+              <details className="work-disclosure col-span-full" open={!eligible.length}>
+                <summary className="text-brand">待处理的电池包（{blockedPacks.length}）</summary>
+                <PagedRecords items={blockedPacks} label="不可用电池包分页" size={4}>
+                  {items => <ul className="mt-2 divide-y divide-line">
+                    {items.map(p => <PackReadiness key={p.id} pack={p} />)}
+                  </ul>}
+                </PagedRecords>
+              </details>
+            )}
+          </form>
+        </details>
+      )}
+      <div id="approval-inbox" className="card-surface p-5">
           <SectionHeader
-            title="四组织联合审批矩阵（按实际策略动态渲染必需组织）"
-            subtitle="常规放行仅需所需组织批准；高风险凭证自动附加 RecycleOrgMSP 独立复核"
+            title="审批任务"
+            subtitle={!allReleases.length ? '暂无放行申请，下方为当前生效的放行条件。'
+              : statusFilter === 'ALL' && pendingCount < allReleases.length
+                ? (pendingCount ? '待会签申请已排在历史记录前。' : '以下为历史记录，无需再次会签。') : undefined}
             icon={<ClipboardCheck className="h-4 w-4 text-[#2563EB]" />}
-            action={
-              <div className="flex flex-wrap gap-1 rounded-lg bg-[#EDF2F7] p-1 text-xs font-semibold">
+            action={allReleases.length > 0 &&
+              <div role="group" aria-label="筛选审批任务" className="approval-filters">
                 {(['ALL', 'PENDING', 'COMPLETED', 'EXPIRED'] as const).map(st => (
                   <button
                     key={st}
+                    aria-pressed={statusFilter === st}
                     onClick={() => {
                       setStatusFilter(st);
                       setPage(1);
                     }}
-                    className={`rounded-md px-3 py-1 transition ${
-                      statusFilter === st ? 'bg-white text-[#10243A] shadow-2xs' : 'text-[#64748B]'
-                    }`}
                   >
                     {st === 'ALL' ? '全部' : st === 'PENDING' ? '待审批' : st === 'EXPIRED' ? '已过期' : '已放行'}
                   </button>
@@ -263,21 +463,41 @@ export default function ApprovalsPage() {
           />
 
           {pagedReleases.length === 0 ? (
-            <EmptyState title="该筛选条件下暂无放行申请" />
+            allReleases.length > 0 && statusFilter !== 'ALL' ? (
+              <div className="work-filter-empty" role="status">
+                该筛选条件下暂无放行申请
+                <button type="button" onClick={() => { setStatusFilter('ALL'); setPage(1); }}>查看全部申请</button>
+              </div>
+            ) : (
+              <dl className="grid gap-4 border-t border-line pt-4 text-sm md:grid-cols-2">
+                <div>
+                  <dt className="font-semibold">常规会签</dt>
+                  <dd className="mt-2 flex flex-wrap gap-2">{data.currentPolicy.requiredOrgs.map(org => <OrgBadge key={org} mspId={org}/>)}</dd>
+                </div>
+                <div>
+                  <dt className="font-semibold">高风险会签</dt>
+                  <dd className="mt-2 flex flex-wrap gap-2">{data.currentPolicy.highRiskOrgs.map(org => <OrgBadge key={org} mspId={org}/>)}</dd>
+                </div>
+                <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-lg bg-slate-50 px-4 py-3 text-ink-secondary md:col-span-2">
+                  <dt>放行前核对最新质检结果</dt>
+                  <dd>风险凭证有效期 {data.currentPolicy.maxRiskSeconds} 秒</dd>
+                  <dd>会签窗口 {data.currentPolicy.releaseSeconds} 秒</dd>
+                </div>
+              </dl>
+            )
           ) : (
-            <div className="space-y-4">
+            <div ref={releaseRows} className="task-rows">
               {pagedReleases.map(rel => {
-                const approvalMap = new Map(rel.approvals.map(a => [a.msp, a]));
+                const { state, deadline, riskFirst, missing } = rel;
                 const pack = packMap.get(rel.packId);
-                const state = releaseState(rel, now);
-                const isHighRisk = rel.risk?.level === 'HIGH' || rel.requiredOrgs.includes('RecycleOrgMSP');
+                const isHighRisk = rel.risk?.level === 'HIGH';
                 return (
-                  <div key={rel.id} className="subtle-surface p-4 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div key={rel.id} data-row-key={rel.id} className="approval-record" data-status={state}>
+                    <div className="approval-main flex flex-wrap items-center justify-between gap-3">
                       <div className="flex items-center gap-3">
-                        <ApprovalRingProgress approved={rel.approvals.length} required={rel.requiredOrgs.length} />
+                        {state === 'PENDING' && <ApprovalRingProgress approved={rel.requiredOrgs.length-missing.length} required={rel.requiredOrgs.length} />}
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="mono font-bold text-[#10243A]">{rel.id}</span>
+                          <strong className="mono text-base text-ink">{rel.packId}</strong>
                           <span
                             className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
                               state === 'COMPLETED'
@@ -285,110 +505,89 @@ export default function ApprovalsPage() {
                                 : state === 'EXPIRED' ? 'bg-[#DC5353]/12 text-[#DC5353]' : 'bg-[#D99A2B]/15 text-[#b07612]'
                             }`}
                           >
-                            {state === 'COMPLETED' ? '已批准放行 (COMPLETED)' : state === 'EXPIRED' ? '已过期' : '待联合审批 (PENDING)'}
+                            {statusLabel(state)}
                           </span>
                           <span
                             className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
                               isHighRisk ? 'bg-[#DC5353]/12 text-[#DC5353]' : 'bg-[#2563EB]/10 text-[#2563EB]'
                             }`}
                           >
-                            风险等级：{rel.risk?.level ?? 'NORMAL'}
+                            {rel.risk?.level==='HIGH'?'高风险':rel.risk?.level==='LOW'?'低风险':rel.risk?.level==='MEDIUM'?'中风险':'风险等级 '+(rel.risk?.level??'未知')}
                           </span>
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setDrawerReleaseId(rel.id)}
-                        className="inline-flex items-center gap-1 rounded-md border border-[#dce4ee] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#172B3A] hover:bg-slate-50"
+                        className="work-secondary"
                       >
-                        <Eye className="h-3 w-3" />
-                        放行详情
+                        <Eye size={16} />
+                        核对放行依据
                       </button>
                     </div>
 
-                    <WindowCountdownBar
-                      expiresAt={rel.expiresAt}
-                      windowSeconds={data?.currentPolicy.releaseSeconds ?? 600}
-                      now={now}
-                      completed={state === 'COMPLETED'}
-                    />
+                    {state === 'PENDING' && <WindowCountdownBar
+                      deadline={deadline} riskFirst={riskFirst} now={now}
+                      windowSeconds={riskFirst ? data.currentPolicy.maxRiskSeconds : data.currentPolicy.releaseSeconds}
+                    />}
+                    {state === 'UNCONFIRMED' && <p className="mt-2 text-sm text-[#955a0c]">
+                      申请或风险凭证的有效期不完整，请刷新后再核对。
+                    </p>}
 
-                    <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-[#64748B]">
+                    <div className="approval-meta mt-2 flex flex-wrap items-center gap-3 text-[11px] text-[#64748B]">
                       <span>
-                        PACK: <strong className="mono text-[#172B3A]">{rel.packId}</strong>
+                        申请编号 <span className="mono">{rel.id}</span>
                       </span>
-                      {pack && <QualityBadge quality={pack.quality} />}
+                      {state === 'PENDING' && <strong className="text-teal">{missing.length
+                        ? '待' + missing.map(orgName).join('、') + '会签' : '会签齐备，待最终放行'}</strong>}
+                      {pack && state === 'PENDING' && <QualityBadge quality={pack.quality} pending={pack.retestPending} />}
                       <span className="mono">策略 v{rel.policyVersion}</span>
-                      <HashChip value={rel.txId} label="tx" />
+                      {rel.txId && <HashChip value={rel.txId} label="tx" />}
                     </div>
 
-                    {/* 仅按 rel.requiredOrgs 动态展示必需组织 */}
-                    <div className={`mt-3 grid grid-cols-2 gap-2 ${rel.requiredOrgs.length === 4 ? 'sm:grid-cols-4' : 'sm:grid-cols-3'}`}>
-                      {rel.requiredOrgs.map(org => {
-                        const sig = approvalMap.get(org);
-                        return (
-                          <div
-                            key={org}
-                            className={`rounded-lg border p-2.5 ${
-                              sig
-                                ? 'border-[#159B76]/35 bg-white text-[#159B76]'
-                                : 'border-dashed border-[#dce4ee] bg-white/70 text-[#64748B]'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between">
-                              <span className="font-bold">{org.replace('MSP', '')}</span>
-                              {sig ? <CheckCircle2 className="h-4 w-4" /> : <span className="text-[10px]">待审批</span>}
-                            </div>
-                            <div className="mono mt-1 truncate text-[10px] text-[#64748B]">
-                              {sig ? formatDateTime(sig.at) : '需 approver 签名'}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                    {state === 'PENDING' ? <SignatureList rel={rel}/> : (
+                      <details className="work-disclosure approval-history">
+                        <summary>会签记录（{rel.requiredOrgs.length-missing.length}/{rel.requiredOrgs.length}）</summary>
+                        <SignatureList rel={rel}/>
+                      </details>
+                    )}
 
-                    {state === 'EXPIRED' && <p className="mt-3 text-[#DC5353]">申请或风险凭证已过期，请重新发起放行申请。</p>}
+                    {(state === 'STALE_APPROVAL' || state === 'EXPIRED') && <p className="mt-3 text-sm text-ink-secondary">
+                      {state === 'EXPIRED' ? '申请或风险凭证已过期。' : '原会签策略已变更。'}
+                      {completedPacks.has(rel.packId) ? '该包已有放行记录，本单仅供查阅。'
+                        : pending.some(row => row.packId === rel.packId) ? '该包已有有效申请，请查看当前待办。'
+                        : releaseRole && eligible.some(row => row.id === rel.packId) ? '如仍需放行，可重新发起申请。'
+                        : '本单仅供查阅。'}
+                    </p>}
                     {state === 'PENDING' && (() => {
-                      const alreadySigned = Boolean(actor?.mspId && rel.approvals.some(a => a.msp === actor.mspId));
-                      const orgRequired = Boolean(actor?.mspId && rel.requiredOrgs.includes(actor.mspId));
-                      const canApprove = actor?.role === 'approver' && orgRequired && !alreadySigned;
-                      const allApproved = rel.requiredOrgs.every(org => rel.approvals.some(a => a.msp === org));
-                      const canFinalize = actor?.mspId === 'PackOrgMSP' && actor?.role === 'release' && allApproved;
-                      const approveHint = alreadySigned
-                        ? '本组织已完成审批'
-                        : !orgRequired
-                          ? '当前组织不在本放行单必需审批列表'
-                          : actor?.role !== 'approver'
-                            ? '需切换为必需组织的审批员 (approver)'
-                            : '点击签署本组织审批';
-                      const finalizeHint = !allApproved
-                        ? '需先完成全部必需组织会签'
-                        : actor?.mspId !== 'PackOrgMSP' || actor?.role !== 'release'
-                          ? '需 PackOrgMSP 放行员 (release) 执行最终放行'
-                          : '全部会签已齐备，可执行最终放行';
+                      const alreadySigned = actor && rel.signatures.has(actor.mspId);
+                      const canApprove = mayApprove(rel);
+                      const canFinalize = mayFinalize(rel);
+                      const allApproved = missing.length === 0;
+                      const approveHint = alreadySigned ? '本组织已完成审批' : '等待所需组织会签';
                       return (
                         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[#dce4ee] pt-3">
-                          <button
+                          {actor && canApprove && <button
                             type="button"
-                            disabled={busy || loading || error !== null || !canApprove}
-                            title={approveHint}
+                            disabled={unavailable}
+                            title="签署本组织审批"
                             onClick={() => void releaseAction('release-approvals', rel, Date.now())}
-                            className="cursor-pointer rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                            className="work-primary"
                           >
-                            {alreadySigned ? '本组织已批准' : `以 ${actor?.name ?? '当前身份'} 批准`}
-                          </button>
-                          <button
+                            {`以 ${actor.name} 批准`}
+                          </button>}
+                          {canFinalize && <button
                             type="button"
-                            disabled={busy || loading || error !== null || !canFinalize}
-                            title={finalizeHint}
+                            disabled={unavailable}
+                            title="全部会签已齐备"
                             onClick={() => void releaseAction('release-finalizations', rel, Date.now())}
-                            className="cursor-pointer rounded-lg bg-[#10243A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#17324f] disabled:cursor-not-allowed disabled:opacity-50"
+                            className="work-primary"
                           >
-                            执行最终放行 (Finalize)
-                          </button>
+                            执行最终放行
+                          </button>}
                           {!canApprove && !canFinalize && (
-                            <span className="text-[11px] text-[#64748B]">
-                              {allApproved ? '会签已齐备，等待 PackOrgMSP release 放行' : approveHint}
+                            <span className="text-sm text-ink-secondary">
+                              {allApproved ? releaseRole ? finalizationIssue(rel) || '请核对电池包持有方和当前状态' : '会签已齐备，等待装配企业最终放行' : approveHint}
                             </span>
                           )}
                         </div>
@@ -401,75 +600,9 @@ export default function ApprovalsPage() {
           )}
 
           <PaginationBar page={safePage} totalPages={totalPages} totalItems={filteredReleases.length} onPageChange={setPage} />
-        </div>
-
-        {/* 右：发起 PACK 放行申请 */}
-        <div className="card-surface p-5 lg:col-span-4">
-          <SectionHeader
-            title="发起 PACK 放行申请"
-            subtitle="仅 PackOrgMSP release 可提交；链码强制核验全部电芯最新质检"
-          />
-
-          <form onSubmit={requestRelease} className="space-y-3.5 text-xs">
-            <div>
-              <label className="mb-1 block font-semibold text-[#64748B]">选择电池包 (PACK)</label>
-              <select
-                value={selectedPackId}
-                onChange={e => setPreferredPackId(e.target.value)}
-                className="mono w-full rounded-lg border border-[#dce4ee] bg-white px-3 py-2 text-xs"
-              >
-                {(data?.packs ?? []).map(p => {
-                  const eligible = p.state === 'ASSEMBLED';
-                  return (
-                    <option key={p.id} value={p.id} disabled={!eligible}>
-                      {p.id} · {p.state} · {p.quality}
-                      {eligible ? '' : '（不可放行）'}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-
-            {(() => {
-              const selectedPack = (data?.packs ?? []).find(p => p.id === selectedPackId);
-              const packEligible = selectedPack?.state === 'ASSEMBLED';
-              const isPackRelease = actor?.mspId === 'PackOrgMSP' && actor?.role === 'release';
-              return (
-                <button
-                  type="submit"
-                  disabled={busy || loading || error !== null || !selectedPackId || !packEligible || !isPackRelease}
-                  title={!isPackRelease ? '仅 PackOrgMSP 放行员 (release) 可发起放行申请' : !packEligible ? '仅已装配 (ASSEMBLED) 状态的电池包可发起放行' : '提交放行申请'}
-                  className="w-full cursor-pointer rounded-lg bg-[#10243A] py-2.5 text-xs font-semibold text-white hover:bg-[#17324f] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {busy
-                    ? '风控评估与链码提交中...'
-                    : !isPackRelease
-                      ? '需 PackOrgMSP release 身份发起'
-                      : !packEligible
-                        ? '所选电池包当前状态不可放行'
-                        : '生成风险凭证并提交放行申请'}
-                </button>
-              );
-            })()}
-          </form>
-
-          {data?.currentPolicy && (
-            <div className="mt-5 border-t border-[#EDF2F7] pt-4 text-xs">
-              <div className="mb-2 font-bold text-[#172B3A]">当前策略 v{data.currentPolicy.version} 必需组织</div>
-              <div className="flex flex-wrap gap-1.5">
-                {data.currentPolicy.requiredOrgs.map(o => (
-                  <OrgBadge key={o} mspId={o} />
-                ))}
-              </div>
-              <div className="mt-2 text-[11px] text-[#64748B]">
-                高风险附加组织：{data.currentPolicy.highRiskOrgs.join(', ')}
-              </div>
-            </div>
-          )}
-        </div>
       </div>
 
-      {/* 放行详情抽屉 */}
+      {/* 核对放行依据抽屉 */}
       <SlideDrawer
         open={Boolean(drawerRelease)}
         onClose={() => setDrawerReleaseId(null)}
@@ -478,14 +611,22 @@ export default function ApprovalsPage() {
       >
         {drawerRelease && (
           <div className="space-y-4 text-xs">
-            <div className="subtle-surface space-y-2 p-4">
+            {actor && canReview ? (
+              <ReleaseVerification key={actor.name + drawerRelease.id} releaseId={drawerRelease.id} actor={actor.name} />
+            ) : (
+              <section className="release-archive">
+                <h3>放行存证</h3>
+                <p>{drawerPack?.holderMSP && <>当前持有方为{orgName(drawerPack.holderMSP)}。</>}以下为申请时的快照、风险凭证和签章记录。</p>
+              </section>
+            )}
+            <div className="release-facts subtle-surface space-y-2 p-4">
               <div className="flex justify-between">
                 <span className="text-[#64748B]">放行单号</span>
                 <span className="mono font-bold">{drawerRelease.id}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-[#64748B]">审批状态</span>
-                <span className="font-bold">{releaseState(drawerRelease, now) === 'EXPIRED' ? '已过期' : drawerRelease.state}</span>
+                <span className="font-bold">{statusLabel(drawerRelease.state)}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-[#64748B]">申请有效期至</span>
@@ -496,7 +637,7 @@ export default function ApprovalsPage() {
                 <span className="mono">{formatDateTime(drawerRelease.risk?.expiresAt)}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#64748B]">快照哈希 (snapshotHash)</span>
+                <span className="text-[#64748B]">快照摘要</span>
                 <HashChip value={drawerRelease.snapshotHash} />
               </div>
               <div className="flex justify-between">
@@ -506,17 +647,19 @@ export default function ApprovalsPage() {
               <div className="flex justify-between">
                 <span className="text-[#64748B]">AI 风险凭证</span>
                 <span className="mono font-semibold">
-                  {drawerRelease.risk?.id} · {drawerRelease.risk?.level} ({drawerRelease.risk?.modelVersion})
+                  {drawerRelease.risk?.id ?? '暂无记录'}
+                  {drawerRelease.risk && <small className="block text-ink-secondary">{drawerRelease.risk.level} · {drawerRelease.risk.modelVersion}</small>}
                 </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-[#64748B]">Fabric 交易</span>
-                <HashChip value={drawerRelease.txId} />
+                {drawerRelease.txId ? <HashChip value={drawerRelease.txId} /> : '未读取'}
               </div>
             </div>
 
             <div className="subtle-surface space-y-2 p-4">
-              <div className="font-bold text-[#172B3A]">风险判定依据</div>
+              <div className="font-bold text-[#172B3A]">签发时辅助摘要</div>
+              <p className="text-ink-secondary">原证据哈希覆盖资产快照摘要、质量分析与行为分析输出。单独统计的缺测数属于链下辅助记录。</p>
               {drawerRelease.riskReview ? (
                 <ul className="list-disc space-y-1 pl-4">
                   {drawerRelease.riskReview.missingMeasurements > 0 && (
@@ -538,8 +681,9 @@ export default function ApprovalsPage() {
             <div>
               <div className="mb-2 font-bold text-[#172B3A]">多组织审批签章明细</div>
               <div className="space-y-2">
+                {drawerRelease.approvals.length === 0 && <p className="text-ink-secondary">暂无机构签章</p>}
                 {drawerRelease.approvals.map(a => (
-                  <div key={a.msp} className="subtle-surface flex items-center justify-between p-3">
+                  <div key={a.msp} className="subtle-surface flex flex-wrap items-center justify-between gap-2 p-3">
                     <div>
                       <OrgBadge mspId={a.msp} />
                       <div className="mt-1">

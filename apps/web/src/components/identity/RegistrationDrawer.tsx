@@ -1,14 +1,17 @@
 'use client';
 
 import React, { useState } from 'react';
-import { CheckCircle2, RefreshCw, ShieldAlert } from 'lucide-react';
-import { TxResultBanner, type CommandResultState } from '@/components/Badges';
+import { CheckCircle2, RefreshCw } from 'lucide-react';
+import { TxResultBanner } from '@/components/Badges';
 import { SlideDrawer } from '@/components/Visuals';
 import { useIdentity } from '@/components/IdentityProvider';
+import { useCommandReceipt } from '@/lib/use-command-receipt';
+import { submitWithReceipt } from '@/lib/commands';
 
 const YEAR_CODES = '123456789ABCDEFGHJKLMNPRSTVWXY';
 const MONTH_CODES = '123456789ABC';
 const DAY_CODES = '123456789ABCDEFGHJKLMNPRSTVWXY0';
+const PRODUCT_PREFIX = { CELL: 'SMAC', MODULE: 'DMAM', PACK: 'DMAP' } as const;
 
 function encodeGbtDate(isoDate: string): string | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
@@ -28,25 +31,27 @@ function encodeGbtDate(isoDate: string): string | null {
 }
 
 function buildStandardCode(kind: 'CELL' | 'MODULE' | 'PACK', chem: 'B' | 'E' | 'J', mfgDate: string): string {
-  const prefix = kind === 'CELL' ? 'SMA' : 'DMA';
-  const tc = kind === 'CELL' ? 'C' : kind === 'MODULE' ? 'M' : 'P';
+  const prefix = PRODUCT_PREFIX[kind];
   const dateCode = encodeGbtDate(mfgDate) ?? 'E11';
   const serial = String(Math.floor(1000000 + Math.random() * 8000000));
-  return `${prefix}${tc}${chem}010000001${dateCode}${serial}`;
+  return `${prefix}${chem}010000001${dateCode}${serial}`;
 }
 
 export function RegistrationDrawer({
   open,
   onClose,
   initialBatchId,
-  onRegistered,
+  onRegistered, registeredCode,
 }: {
   open: boolean;
   onClose: () => void;
   initialBatchId: string;
-  onRegistered: (code: string) => Promise<void>;
+  onRegistered: (code: string) => void;
+  registeredCode: string;
 }) {
-  const { actor } = useIdentity();
+  const { actor, loading, switching } = useIdentity();
+  const command = useCommandReceipt({ unavailable: loading || switching });
+  const [prepared, setPrepared] = useState('');
   return (
     <SlideDrawer
       open={open}
@@ -57,7 +62,11 @@ export function RegistrationDrawer({
       {open && (
         <RegistrationDrawerBody
           key={`${initialBatchId}-${actor?.mspId ?? ''}`}
+          command={command}
+          prepared={prepared}
+          setPrepared={setPrepared}
           initialBatchId={initialBatchId}
+          registeredCode={registeredCode}
           onRegistered={onRegistered}
         />
       )}
@@ -66,19 +75,23 @@ export function RegistrationDrawer({
 }
 
 function RegistrationDrawerBody({
+  command, prepared, setPrepared,
   initialBatchId,
-  onRegistered,
+  onRegistered, registeredCode,
 }: {
+  command: ReturnType<typeof useCommandReceipt>;
+  prepared: string;
+  setPrepared: (id: string) => void;
   initialBatchId: string;
-  onRegistered: (code: string) => Promise<void>;
+  onRegistered: (code: string) => void;
+  registeredCode: string;
 }) {
-  const { actor, loading: identityLoading, switching, roleScoped, switchActor } = useIdentity();
+  const { actor } = useIdentity();
 
   const initialKind: 'CELL' | 'MODULE' | 'PACK' =
     actor?.mspId === 'PackOrgMSP' && actor.role === 'manufacturer' ? 'MODULE' : 'CELL';
 
-  const [regBusy, setRegBusy] = useState(false);
-  const [regBanner, setRegBanner] = useState<CommandResultState | null>(null);
+  const { busy: regBusy, blocked } = command;
   const [regBatchId, setRegBatchId] = useState(initialBatchId);
   const [regKind, setRegKind] = useState<'CELL' | 'MODULE' | 'PACK'>(initialKind);
   const [regChem, setRegChem] = useState<'B' | 'E' | 'J'>('B');
@@ -87,187 +100,78 @@ function RegistrationDrawerBody({
   const [regLifeMonths, setRegLifeMonths] = useState('96');
 
   const canCreateBatch = actor?.mspId === 'CellOrgMSP' && actor?.role === 'manufacturer';
+  const normalized = regCode.trim().toUpperCase();
+  const formatOk = /^[0-9A-Z]{24}$/.test(normalized);
+  const dateMatches = encodeGbtDate(regMfgDate) === normalized.slice(14, 17);
+  const parts = [['厂商',0,3],['类型',3,4],['材料',4,5],['规格',5,7],['追溯',7,14],['日期',14,17],['序列号',17,24]] as const;
   const requiredActorForKind = regKind === 'CELL' ? 'cell-manufacturer' : 'pack-manufacturer';
   const requiredMspForKind = regKind === 'CELL' ? 'CellOrgMSP' : 'PackOrgMSP';
   const canRegisterSelectedKind = actor?.mspId === requiredMspForKind && actor?.role === 'manufacturer';
 
+  const validDate = !!encodeGbtDate(regMfgDate) && regMfgDate === regMfgDate.trim() && regMfgDate <= new Date().toISOString().slice(0,10);
+  const matchesKind = normalized.startsWith(PRODUCT_PREFIX[regKind] + regChem);
+  const lifeMonths = Number(regLifeMonths);
+  const validLifetime = Number.isInteger(lifeMonths) && lifeMonths >= 1 && lifeMonths <= 1200;
+  const confirmed = !!registeredCode && registeredCode === normalized;
+  const canRegister = !confirmed && !blocked && canRegisterSelectedKind && formatOk && matchesKind && dateMatches && validDate &&
+    validLifetime && (regKind !== 'CELL' || !!regBatchId.trim());
+
   async function createBatchFlow(e: React.FormEvent) {
     e.preventDefault();
     const batchId = regBatchId.trim();
-    if (!batchId || regBusy || identityLoading || switching) return;
-    setRegBusy(true);
-    setRegBanner(null);
-    try {
-      const lotId = `${batchId}-lot`;
-      const lotRes = await fetch('/api/bff/commands/material-lots', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          data: { id: lotId, ownerMSP: 'CellOrgMSP', simulation: true },
-          autoHashes: { sourceHash: `lot:${lotId}` },
-        }),
-      });
-      const lotJson = await lotRes.json();
-      const lotCode = lotJson.errorCode ?? lotJson.code;
-      if (!lotJson.completed && lotCode !== 'ALREADY_EXISTS') {
-        setRegBanner({
-          ok: false,
-          title:
-            lotCode === 'FORBIDDEN'
-              ? `创建原料批次权限不足（需 cell-manufacturer，当前 ${actor?.name ?? '—'}）`
-              : `创建原料批次失败（${lotId}）`,
-          requestId: lotJson.requestId,
-          stage: lotJson.stage,
-          errorCode: lotCode ?? 'REJECTED',
-        });
-        return;
-      }
-
-      const res = await fetch('/api/bff/commands/batches', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          data: { id: batchId, makerMSP: 'CellOrgMSP', materialLotIds: [lotId], simulation: true },
-        }),
-      });
-      const json = await res.json();
-      const errCode = json.errorCode ?? json.code;
-      setRegBanner(
-        json.completed
-          ? {
-              ok: true,
-              title: `已创建原料与电芯生产批次 ${batchId}`,
-              requestId: json.requestId,
-              txId: json.txId,
-              stage: json.stage,
-              blockNumber: json.blockNumber,
-            }
-          : {
-              ok: false,
-              title:
-                errCode === 'FORBIDDEN'
-                  ? `创建电芯批次权限不足（需 cell-manufacturer，当前 ${actor?.name ?? '—'}）`
-                  : `创建生产批次失败（${batchId}）`,
-              requestId: json.requestId,
-              stage: json.stage,
-              errorCode: errCode ?? 'REJECTED',
-            },
-      );
-    } finally {
-      setRegBusy(false);
+    if (!batchId || blocked || !canCreateBatch || !actor) return;
+    const lotId = `${batchId}-lot`;
+    if (prepared !== batchId) {
+      const lot = await command.submit(() => submitWithReceipt('commands/material-lots', actor, {
+        data: { id: lotId, ownerMSP: 'CellOrgMSP', simulation: true },
+        autoHashes: { sourceHash: `lot:${lotId}` },
+      }, { success: '原料批次已创建', failure: `创建原料批次失败（${lotId}）` }),
+      { onVerified: () => setPrepared(batchId) });
+      // A later receipt check can only confirm the lot. Continuing requires a new user action.
+      if (!lot || (!lot.ok && lot.errorCode !== 'ALREADY_EXISTS')) return;
     }
+    await command.submit(() => submitWithReceipt('commands/batches', actor, {
+      data: { id: batchId, makerMSP: 'CellOrgMSP', materialLotIds: [lotId], simulation: true },
+    }, {
+      success: `已创建原料与电芯生产批次 ${batchId}`,
+      failure: `创建生产批次失败（${batchId}），原料批次已存在`,
+    }), { onVerified: () => setPrepared('') });
   }
 
   async function registerBatteryFlow(e: React.FormEvent) {
     e.preventDefault();
-    if (regBusy || identityLoading || switching) return;
-    const code = regCode.trim().toUpperCase();
-    const assetId = `ui-${regKind.toLowerCase()}-${Date.now().toString(36)}`;
-    setRegBusy(true);
-    setRegBanner(null);
-    try {
-      const res = await fetch('/api/bff/commands/assets', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          data: {
-            id: assetId,
-            code,
-            batchId: regKind === 'CELL' ? regBatchId.trim() : '',
-            model: 'sim-3000',
-            manufacturedAt: regMfgDate,
-            designLifeMonths: Number(regLifeMonths) || 96,
-          },
-          autoHashes: {
-            manufactureSourceHash: `mfg:${assetId}:${code}`,
-            specSourceHash: `spec:${assetId}:sim-3000`,
-          },
-        }),
+    if (!actor || !canRegister) return;
+    const code = normalized;
+    await command.submit(() => {
+      const assetId = `ui-${regKind.toLowerCase()}-${Date.now().toString(36)}`;
+      return submitWithReceipt('commands/assets', actor, {
+        data: {
+          id: assetId, code, batchId: regKind === 'CELL' ? regBatchId.trim() : '',
+          model: 'sim-3000', manufacturedAt: regMfgDate, designLifeMonths: lifeMonths,
+        },
+        autoHashes: {
+          manufactureSourceHash: `mfg:${assetId}:${code}`,
+          specSourceHash: `spec:${assetId}:${code}`,
+        },
+      }, {
+        success: `24 位编码建档成功：${assetId}`,
+        failure: `编码建档被拒绝（当前 ${actor.name}）`,
+        forbidden: `建档需 ${requiredActorForKind} 岗位，请核对当前身份。`,
       });
-      const json = await res.json();
-      if (json.completed) {
-        setRegBanner({
-          ok: true,
-          title: `24 位编码建档成功：${assetId}`,
-          requestId: json.requestId,
-          txId: json.txId,
-          stage: json.stage,
-          blockNumber: json.blockNumber,
-        });
-        await onRegistered(code);
-      } else {
-        const errCode = json.errorCode ?? json.code ?? 'REJECTED';
-        setRegBanner({
-          ok: false,
-          title:
-            errCode === 'FORBIDDEN'
-              ? `编码建档权限不匹配（${regKind} 需 ${requiredActorForKind}，当前 ${actor?.name ?? '—'}）`
-              : `编码建档被拒绝（当前 ${actor?.name ?? '—'}）`,
-          requestId: json.requestId,
-          stage: json.stage,
-          errorCode: errCode,
-        });
-      }
-    } finally {
-      setRegBusy(false);
-    }
+    }, { onVerified: () => onRegistered(code) });
   }
 
   return (
     <div className="space-y-5 text-xs">
-        {regBanner && <TxResultBanner result={regBanner} onClose={() => setRegBanner(null)} />}
-
-        {!roleScoped && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-ink-secondary">快捷切身份：</span>
-            <button
-              type="button"
-              disabled={switching}
-              onClick={() => {
-                void switchActor('cell-manufacturer');
-                setRegKind('CELL');
-                setRegCode(buildStandardCode('CELL', regChem, regMfgDate));
-              }}
-              className={`mono cursor-pointer rounded-md border px-2.5 py-1 font-medium transition ${
-                actor?.name === 'cell-manufacturer'
-                  ? 'border-brand bg-brand/10 text-brand'
-                  : 'border-line bg-canvas text-ink hover:border-brand'
-              }`}
-            >
-              cell-manufacturer (建电芯/批次)
-            </button>
-            <button
-              type="button"
-              disabled={switching}
-              onClick={() => {
-                void switchActor('pack-manufacturer');
-                setRegKind('MODULE');
-                setRegCode(buildStandardCode('MODULE', regChem, regMfgDate));
-              }}
-              className={`mono cursor-pointer rounded-md border px-2.5 py-1 font-medium transition ${
-                actor?.name === 'pack-manufacturer'
-                  ? 'border-teal bg-teal/10 text-teal'
-                  : 'border-line bg-canvas text-ink hover:border-teal'
-              }`}
-            >
-              pack-manufacturer (建模组/PACK)
-            </button>
-          </div>
-        )}
+        <TxResultBanner {...command.banner} />
 
         {/* Step 1: Create Batch */}
-        <form onSubmit={e => void createBatchFlow(e)} className="subtle-surface space-y-3 p-4">
+        {canCreateBatch && <form onSubmit={e => void createBatchFlow(e)} className="subtle-surface space-y-3 p-4">
           <div className="flex items-center justify-between gap-2">
-            <div className="font-bold text-ink">步骤 1：创建原料批次 &amp; 电芯生产批次 (cell-manufacturer)</div>
-            {canCreateBatch ? (
-              <span className="inline-flex items-center gap-1 rounded bg-success/12 px-2 py-0.5 text-[10px] font-semibold text-success">
-                <CheckCircle2 className="h-3 w-3" /> 证书匹配
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 rounded bg-warning/15 px-2 py-0.5 text-[10px] font-semibold text-[#a86e0c]">
-                <ShieldAlert className="h-3 w-3" /> 需 cell-manufacturer
-              </span>
-            )}
+            <div className="font-bold text-ink">创建原料与电芯生产批次</div>
+            <span className="inline-flex items-center gap-1 rounded bg-success/12 px-2 py-0.5 text-[10px] font-semibold text-success">
+              <CheckCircle2 className="h-3 w-3" /> 证书匹配
+            </span>
           </div>
           <div>
             <label htmlFor="reg-batch-id" className="mb-1 block font-semibold text-ink-secondary">
@@ -276,6 +180,7 @@ function RegistrationDrawerBody({
             <input
               id="reg-batch-id"
               type="text"
+              required disabled={regBusy}
               value={regBatchId}
               onChange={e => setRegBatchId(e.target.value)}
               className="mono w-full rounded-lg border border-line bg-white px-3 py-2 text-xs outline-none focus:border-brand focus:ring-2 focus:ring-brand/15"
@@ -283,40 +188,17 @@ function RegistrationDrawerBody({
           </div>
           <button
             type="submit"
-            disabled={regBusy || identityLoading || switching}
-            className="w-full cursor-pointer rounded-lg bg-navy-900 py-2 font-semibold text-white transition hover:bg-navy-800 disabled:opacity-50"
+            disabled={blocked || !regBatchId.trim()}
+            className="work-primary w-full"
           >
-            {regBusy ? '提交中...' : '提交并创建生产批次'}
+            {regBusy ? '处理中...' : prepared && prepared === regBatchId.trim() ? '继续创建生产批次' : '提交并创建生产批次'}
           </button>
-        </form>
+        </form>}
 
         {/* Step 2: Register 24-Char Asset */}
-        <form onSubmit={e => void registerBatteryFlow(e)} className="subtle-surface space-y-3 p-4">
-          <div className="font-bold text-ink">步骤 2：按 GB/T 34014 24 位编码登记新电池资产</div>
-
-          {/* Explicit Organization-to-Product-Tier Permission Guard Banner (Fixes Bug 1 confusion) */}
-          {!canRegisterSelectedKind && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning/12 px-3 py-2 text-[11px] text-[#8a5808]">
-              <span className="flex items-center gap-1.5 leading-snug">
-                <ShieldAlert className="h-4 w-4 shrink-0 text-warning" />
-                <span>
-                  {regKind === 'CELL'
-                    ? `电芯单体 (CELL · SMA) 须由 cell-manufacturer 登记，当前为 ${actor?.name ?? '未加载'}。`
-                    : `${regKind === 'MODULE' ? '电池模组 (MODULE)' : '动力电池包 (PACK)'} (DMA) 须由 pack-manufacturer 登记，当前 ${actor?.name ?? '未加载'} 仅可登记电芯。`}
-                </span>
-              </span>
-              {!roleScoped && (
-                <button
-                  type="button"
-                  disabled={switching}
-                  onClick={() => void switchActor(requiredActorForKind)}
-                  className="mono cursor-pointer rounded-md border border-warning/45 bg-white px-2 py-0.5 font-semibold text-ink hover:border-brand"
-                >
-                  切换为 {requiredActorForKind}
-                </button>
-              )}
-            </div>
-          )}
+        <form onSubmit={e => void registerBatteryFlow(e)} className="subtle-surface p-4">
+          <fieldset disabled={regBusy} className="min-w-0 space-y-3">
+          <div className="font-bold text-ink">登记电池数字身份</div>
 
           <div className="grid grid-cols-2 gap-2.5">
             <div>
@@ -333,9 +215,10 @@ function RegistrationDrawerBody({
                 }}
                 className="w-full rounded-lg border border-line bg-white px-2.5 py-2 text-xs outline-none focus:border-brand"
               >
-                <option value="CELL">电芯单体 (CELL · SMA · 需 cell-manufacturer)</option>
-                <option value="MODULE">电池模组 (MODULE · DMA · 需 pack-manufacturer)</option>
-                <option value="PACK">动力电池包 (PACK · DMA · 需 pack-manufacturer)</option>
+                {canCreateBatch ? <option value="CELL">电芯单体 (CELL · SMA)</option> : <>
+                  <option value="MODULE">电池模组 (MODULE · DMA)</option>
+                  <option value="PACK">动力电池包 (PACK · DMA)</option>
+                </>}
               </select>
             </div>
             <div>
@@ -376,16 +259,30 @@ function RegistrationDrawerBody({
             <input
               id="reg-code"
               type="text"
+              aria-describedby="registration-segments"
               value={regCode}
               onChange={e => setRegCode(e.target.value.toUpperCase())}
               className="mono w-full rounded-lg border border-line bg-white px-3 py-2 font-bold outline-none focus:border-brand focus:ring-2 focus:ring-brand/15"
             />
           </div>
 
+          <div id="registration-segments">
+            <dl className="registration-code">{parts.map(([label,start,end]) => (
+              <div key={label} data-warning={label === '日期' && !dateMatches}>
+                <dt>{label}</dt><dd>{normalized.slice(start,end) || '—'}</dd>
+              </div>
+            ))}</dl>
+            <p className={formatOk && matchesKind && validDate && dateMatches ? 'mt-1 text-ink-secondary' : 'mt-1 text-danger'} role="status">
+              {!formatOk ? `已输入 ${normalized.length} 位，请填写 24 位大写字母或数字`
+                : !matchesKind ? '编码前 5 位与所选厂商、层级或材料不符，请核对'
+                : !validDate ? '请按 YYYY-MM-DD 填写有效制造日期，不能晚于今天'
+                : dateMatches ? '24 位 · 日期段与制造日期一致' : '第 15–17 位与制造日期不一致，请核对'}
+            </p>
+          </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div>
               <label htmlFor="reg-mfg-date" className="mb-1 block font-semibold text-ink-secondary">
-                制造日期 (manufacturedAt)
+                制造日期
               </label>
               <input
                 id="reg-mfg-date"
@@ -409,6 +306,7 @@ function RegistrationDrawerBody({
               <input
                 id="reg-life"
                 type="number"
+                required min={1} max={1200} step={1} aria-invalid={!validLifetime}
                 value={regLifeMonths}
                 onChange={e => setRegLifeMonths(e.target.value)}
                 className="mono w-full rounded-lg border border-line bg-white px-2.5 py-2 outline-none focus:border-brand"
@@ -416,13 +314,16 @@ function RegistrationDrawerBody({
             </div>
           </div>
 
+          {!validLifetime && <p role="status" className="text-danger">设计寿命须为 1 至 1200 个月的整数。</p>}
+          {regKind === 'CELL' && !regBatchId.trim() && <p role="status" className="text-danger">请先填写电芯批次号。</p>}
           <button
             type="submit"
-            disabled={regBusy || identityLoading || switching}
-            className="w-full cursor-pointer rounded-lg bg-brand py-2.5 font-semibold text-white transition hover:bg-brand-hover disabled:opacity-50"
+            disabled={!canRegister}
+            className="work-primary w-full"
           >
-            {regBusy ? '链码建档提交中...' : `以 ${actor?.name ?? '当前身份'} 写入 24 位标准电池数字身份`}
+            {regBusy ? '处理中...' : confirmed ? '此编码已建档' : `以 ${actor?.name ?? '当前身份'} 写入 24 位标准电池数字身份`}
           </button>
+          </fieldset>
         </form>
       </div>
   );

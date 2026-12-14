@@ -1,7 +1,7 @@
 import {NextResponse} from 'next/server';
 import {sign} from 'node:crypto';
-import {callBackendApi,canonicalJson,getActorPrivateKeyPem} from '@/lib/server/api-client';
-import {getSessionActor,verifyCsrf,jsonRelay} from '@/lib/server/session';
+import {canonicalJson,getActorPrivateKeyPem} from '@/lib/server/api-client';
+import { callSessionApi,getSessionActor,verifyCsrf,jsonRelay} from '@/lib/server/session';
 
 export async function POST(request:Request) {
   const denied=verifyCsrf(request); if(denied)return denied;
@@ -12,5 +12,5 @@ export async function POST(request:Request) {
   const {name}=await getSessionActor();
   const manifest={requestId,data};
   const signature=sign('sha256',Buffer.from(canonicalJson(manifest)),getActorPrivateKeyPem(name)).toString('base64');
-  return jsonRelay(await callBackendApi(name,'POST','/imports/mes',{...manifest,signature}));
+  return jsonRelay(await callSessionApi(name,'POST','/imports/mes',{...manifest,signature}));
 }

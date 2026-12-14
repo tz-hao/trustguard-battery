@@ -8,12 +8,22 @@ const asset={id:'cell-one',code,type:'CELL',state:'REGISTERED',quality:'QC_PASSE
   firstUseAt:null,serviceAge:null,designLifeMonths:96,updatedAt:'2024-02-02T00:00:00Z',version:2,txId:'later-change',assemblyVersion:0,
   children:[],evidence:{source:'FABRIC_COMMITTED_STATE'},inspectionVersion:1};
 const other={...asset,id:'cell-two'}, moduleA={...asset,id:'module-A',type:'MODULE'}, packA={...asset,id:'pack-A',type:'PACK'};
-async function setup(page:Page){
+test.beforeEach(({baseURL})=>{
+  expect(['127.0.0.1','localhost']).toContain(new URL(baseURL!).hostname);
+});
+test.afterEach(async ({context})=>{
+  await context.request.post('/api/bff/session',{data:{logout:true}});
+});
+
+async function setup(page:Page, selectedActor = actor){
+  const session = await page.request.post('/api/bff/session',{data:{intent:'login',actorName:selectedActor.name}});
+  expect(session.ok()).toBeTruthy();
+  let retested=false;
   const errors:string[]=[];page.on('pageerror',err=>errors.push(err.message));
   await page.route('**/api/bff/**',async route=>{
     const u=new URL(route.request().url());
     switch(u.pathname.split('/').pop()){
-      case 'session':return route.fulfill({json:{actor,identities:[actor]}});
+      case 'session':return route.continue();
       case 'assets':return route.fulfill({json:{assets:[asset,other,moduleA,packA]}});
       case 'batches':return route.fulfill({json:{batches:[{id:'same-batch',cells:[],cellCount:2}]}});
       case 'battery':return route.fulfill({json:{rawCode:code,codeValid:true,registered:true,battery:asset,
@@ -26,8 +36,15 @@ async function setup(page:Page){
       case 'scans':return route.fulfill({json:route.request().method()==='POST'?{site:'检测站',previousSite:'电芯厂'}:[]});
       case 'mes':return route.fulfill({json:{completed:true,result:{version:3},txId:'mes-test'}});
       case 'inspections':
-        if(route.request().method()==='POST') return route.fulfill({json:{command:{completed:true,txId:'signed-test'}}});
-        return route.fulfill({json:u.searchParams.has('subject')?{state:{inspectionVersion:1,quality:'QC_REJECTED'},proposal:{proposedTx:'proposal-1'},reports:[]}:
+        if(route.request().method()==='POST') {
+          retested=true;
+          const {requestId}=route.request().postDataJSON();
+          return route.fulfill({json:{reportUpload:{stored:true},command:{requestId,stage:'ledger-verified',completed:true,txId:'signed-test'}}});
+        }
+        if(retested && u.searchParams.has('subject')) return route.fulfill({json:{
+          state:{inspectionVersion:2,quality:'QC_PASSED'}, proposal:null, reports:[],
+        }});
+        return route.fulfill({json:u.searchParams.has('subject')?{state:{inspectionVersion:1,quality:'QC_REJECTED'},proposal:{version:1,proposedTx:'proposal-1'},reports:[]}:
           {measurements:[],reports:[],inspections:[]}});
       default:return route.fulfill({status:404,json:{code:'NOT_FOUND'}});
     }
@@ -85,20 +102,24 @@ test('单电芯正向查询与未装配状态',async({page})=>{
 test('批次独立复检提交包含原版本',async({page})=>{
   const errors=await setup(page);await page.goto('/inspections');
   await page.getByLabel('质检对象').selectOption('batch:same-batch');
+  await page.locator('.quality-review').getByLabel('检测结论').selectOption('QC_PASSED');
   await page.getByLabel('检测说明或复检理由').fill('已独立复测');
   const req=page.waitForRequest(r=>r.url().endsWith('/bff/inspections')&&r.method()==='POST');
   await page.getByRole('button',{name:'独立签发复检'}).click();
-  expect((await req).postDataJSON()).toMatchObject({assetId:'batch:same-batch',retest:true,expectedVersion:1});
+  expect((await req).postDataJSON()).toMatchObject({assetId:'batch:same-batch',result:'QC_PASSED',retest:true,expectedVersion:1,
+    expectedActor:'lab-inspector',requestId:expect.stringMatching(/^cmd-ui-ins-/)});
+  await expect(page.getByText(/当前 v2 · QC_PASSED/)).toBeVisible();
   await expect(page.getByText('已核验交易 signed-test')).toBeVisible();expect(errors).toEqual([]);
 });
 test('MES 示例上传与确认',async({page})=>{
-  await setup(page);await page.goto('/identity');
+  await setup(page, {...actor, name:'cell-manufacturer', mspId:'CellOrgMSP', role:'manufacturer'});await page.goto('/identity');
+  await page.getByText('产线生产记录批量导入').click();
   const file=await readFile(new URL('../public/examples/mes-production.json',import.meta.url));
   await page.getByLabel('生产或装配文件').setInputFiles({name:'mes.json',mimeType:'application/json',buffer:file});
   const req=page.waitForRequest(r=>r.url().endsWith('/imports/mes'));await page.getByRole('button',{name:'导入 MES 文件'}).click();
   expect((await req).postDataJSON()).toEqual(JSON.parse(file.toString()));await expect(page.getByText(/已核验 3 行/)).toBeVisible();
 });
 test('现场确认后显示异地冲突',async({page})=>{
-  await setup(page);await page.goto('/identity?code='+code);await page.getByRole('button',{name:'登记本站扫码'}).click();
+  await setup(page);await page.goto('/identity?code='+code);await page.getByText('标签扫码站点记录与异地冲突监测', {exact:true}).click();await page.getByRole('button',{name:'登记本站扫码'}).click();
   await expect(page.getByText('异地冲突预警：电芯厂 → 检测站')).toBeVisible();
 });

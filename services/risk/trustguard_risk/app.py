@@ -57,7 +57,12 @@ def readiness():
 
 @app.post("/quality/analyze")
 def quality(request: QualityRequest):
-    return {"results": [app.state.quality.analyze(row) for row in request.measurements]}
+    analyzer = app.state.quality
+    results = [analyzer.analyze(row) for row in request.measurements]
+    if request.include_reference:
+        for row, result in zip(request.measurements, results):
+            result["referenceRange"] = analyzer.reference_ranges.get(row.group)
+    return {"results": results}
 
 
 @app.post("/operations/analyze")

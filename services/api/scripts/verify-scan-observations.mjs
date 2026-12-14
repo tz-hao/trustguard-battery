@@ -25,7 +25,8 @@ try{
   }
   await pool.query(await readFile(new URL('../migrations/005_scan_observations.sql',import.meta.url),'utf8'));
   const code='SMACB010000001E119876543';
-  const service=new ScanService({pool},{query:async(_identity,kind,id)=>{assert.equal(kind,'battery');if(id!==code) throw Error('NOT_FOUND');}});
+  const other='SMACB010000001E119876544';
+  const service=new ScanService({pool},{query:async(_identity,kind,id)=>{assert.equal(kind,'battery');if(id!==code&&id!==other) throw Error('NOT_FOUND');}});
   const actor=(mspId,role)=>({identity:{mspId,role},actorHash:mspId+role});
   const cell=actor('CellOrgMSP','manufacturer'),lab=actor('LabOrgMSP','inspector'),auditor=actor('LabOrgMSP','auditor');
   const input={code,requestId:randomUUID()};
@@ -34,11 +35,16 @@ try{
   const [first,replay]=await Promise.all([service.record(cell,input),service.record(cell,input)]);
   assert.deepEqual(first,replay);assert.equal(first.previousSite,null);
   assert.equal((await service.record(cell,{code,requestId:randomUUID()})).previousSite,null);
-  const warning=await service.record(lab,{code,requestId:randomUUID()});
+  await assert.rejects(service.record(cell,{...input,code:other}),{status:409});
+  assert.deepEqual(await service.recent(auditor,other),[]);
+  const warning=await service.record(lab,input);
   assert.equal(warning.previousSite,'电芯厂');assert.equal(warning.site,'检测站');
   assert.equal((await service.recent(auditor,code)).length,3);assert.equal((await service.recent(lab,code)).length,1);
   await pool.query("UPDATE scan_observations SET observed_at=observed_at-interval '11 minutes'");
   assert.equal((await service.record(cell,{code,requestId:randomUUID()})).previousSite,null);
+  assert.deepEqual(await service.record(lab,input), (await service.recent(lab,code))[0]);
+  assert.equal((await service.record(lab,input)).previousSite,warning.previousSite);
+  assert.equal((await service.recent(auditor,code)).length,4);
   console.log('PASS · PostgreSQL: parallel replay, same-site repeat, cross-site alert, 10-minute expiry, role and site boundaries');
 }finally{
   if(pool)await pool.end();

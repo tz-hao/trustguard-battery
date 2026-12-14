@@ -12,14 +12,17 @@ import { BatteryController } from '../../services/api/dist/controller.js';
 import { OverviewService } from '../../services/api/dist/overview.js';
 import { canonicalJson } from '../../services/api/dist/config.js';
 import { PolicyService } from '../../services/api/dist/policy.js';
-import { createPublicKey } from 'node:crypto';
+import { createPublicKey, randomBytes } from 'node:crypto';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
 // Normal Next routes, mTLS identity, Nest controller and Go rules. Only the
 // transaction transport, peer receipts and SQL index are replaced for this fixture.
-export async function startTransferWeb({withPolicy=false} = {}) {
-  const deployment = withPolicy ? JSON.parse(await readFile(path.join(root,'infrastructure/runtime/business/deployment-1.4.json'),'utf8')) : null;
+export async function startTransferWeb({withPolicy=false,reviewerPasswords={},onQuery,readFixture} = {}) {
+  const runtime = process.env.TRUSTGUARD_IDENTITIES_FILE ? path.dirname(process.env.TRUSTGUARD_IDENTITIES_FILE)
+    : path.join(root, 'infrastructure/runtime/business');
+  const deployment = withPolicy ? JSON.parse(await readFile(path.join(runtime, 'deployment-1.5.json'),'utf8')) : null;
+  const adminPassword = randomBytes(32).toString('hex');
   const work = await mkdtemp(path.join(os.tmpdir(), 'trustguard-transfer-'));
   const certificates = path.join(work, 'identities');
   const localFile = name => readFile(path.join(certificates, name));
@@ -53,7 +56,10 @@ export async function startTransferWeb({withPolicy=false} = {}) {
     engine.stdin.write(JSON.stringify({op,...data})+'\n');
   });
   const actorFor = i => ({MSP:i.mspId, ID:i.name, Role:i.role});
-  const fabric = { query: (identity, kind, id) => ledger('query',{actor:actorFor(identity), query:{kind,id}}) };
+  const fabric = { query(identity, kind, id) {
+    onQuery?.(kind);
+    return ledger('query',{actor:actorFor(identity), query:{kind,id}});
+  } };
   const receipts = new Map();
   const receiptKey = (actor,id) => actor.identity.name + ':' + id;
   const transactions = {
@@ -69,7 +75,8 @@ export async function startTransferWeb({withPolicy=false} = {}) {
         const result = await ledger('execute',{actor:actorFor(actor.identity),command});
         const receipt = await fabric.query(actor.identity,'request',command.requestId);
         if (result.txId !== receipt.result.txId) throw new Error('FIXTURE_RECEIPT_MISMATCH');
-        response = {completed:true, stage:'isolated-memory', requestId:command.requestId, txId:result.txId, result};
+        // Mirror the API receipt only after independently reading the in-memory result.
+        response = {completed:true, stage:'ledger-verified', transport:'isolated-memory', requestId:command.requestId, txId:result.txId, result};
       } catch (error) {
         response = {completed:false, stage:'rejected', requestId:command.requestId, errorCode:error.message.split(':')[0]};
       }
@@ -108,9 +115,24 @@ export async function startTransferWeb({withPolicy=false} = {}) {
     try {
       const identity = identities.find(i => i.clientFingerprint === req.socket.getPeerCertificate().fingerprint256);
       if (!identity) return send(403,{code:'UNKNOWN_CLIENT_CERTIFICATE'});
-      if (req.url === '/api/v1/overview/transfers' && req.method === 'GET') return send(200,await overview.transfers());
+      const actor = {identity,actorHash:identity.clientFingerprint};
+      if (req.url === '/api/v1/overview/transfers' && req.method === 'GET') return send(200,await overview.transfers(actor));
+      const url = new URL(req.url,'https://localhost');
+      if (readFixture && req.method === 'GET') {
+        const {name,mspId,role}=identity;
+        const fixture=await readFixture(url,{name,mspId,role});
+        if (fixture) return send(fixture.status ?? 200,fixture.data);
+      }
+      if (url.pathname.startsWith('/api/v1/quality/') && req.method === 'GET') {
+        const subject = decodeURIComponent(url.pathname.slice('/api/v1/quality/'.length));
+        return send(200,await controller.qualitySubject({actor},subject,url.searchParams.get('view')));
+      }
+      const target = req.url.match(/^\/api\/v1\/(assets|transfers)\/([a-zA-Z0-9_.-]+)$/);
+      if (target && req.method === 'GET') {
+        return send(200, target[1] === 'assets' ? await controller.asset({actor},target[2]) : await controller.transfer({actor},target[2]));
+      }
       if (req.url === '/api/v1/overview/dashboard' && req.method === 'GET') return send(200,{summary:{chaincode:{name:'memory-fixture',version:'test'}}});
-      if (withPolicy && req.url === '/api/v1/overview/releases' && req.method === 'GET') {
+      if (withPolicy && req.url === '/api/v1/overview/policies' && req.method === 'GET') {
         return send(200,{currentPolicy,candidates:[],previews:previews.map(p=>({id:p.id,passed:p.passed,
           policyHash:p.policy_hash,testsHash:p.tests_hash,baseVersion:p.base_version,report:p.report,createdAt:new Date().toISOString()}))});
       }
@@ -148,11 +170,22 @@ export async function startTransferWeb({withPolicy=false} = {}) {
     const port=probe.address().port; await new Promise(resolve=>probe.close(resolve));
     const url='http://127.0.0.1:'+port;
     web=spawn(process.execPath,[path.join(root,'node_modules/next/dist/bin/next'),'start','-H','127.0.0.1','-p',String(port)],
-      {cwd:path.join(root,'apps/web'), env:{...process.env, TRUSTGUARD_IDENTITIES_FILE:path.join(certificates,'identities.json'),
+      {cwd:process.env.TRUSTGUARD_TEST_WEB_DIR || path.join(root,'apps/web'), env:{...process.env, TRUSTGUARD_ADMIN_PASSWORD:adminPassword,
+        TRUSTGUARD_CELL_AUDITOR_PASSWORD:reviewerPasswords.cell ?? '',
+        TRUSTGUARD_PACK_AUDITOR_PASSWORD:reviewerPasswords.pack ?? '',
+        TRUSTGUARD_LAB_AUDITOR_PASSWORD:reviewerPasswords.lab ?? '',
+        TRUSTGUARD_RECYCLE_AUDITOR_PASSWORD:reviewerPasswords.recycle ?? '',
+        TRUSTGUARD_IDENTITIES_FILE:path.join(certificates,'identities.json'),
         TRUSTGUARD_API_BASE_URL:'https://127.0.0.1:'+api.address().port+'/api/v1'},stdio:['ignore','ignore','inherit']});
+    const loginAdmin = async client => {
+      const response=await client.post(url+'/api/bff/management-session',{
+        data:{intent:'login',actorName:'cell-admin',organization:'CellOrgMSP',password:adminPassword},
+      });
+      if (!response.ok()) throw new Error('isolated management login failed');
+    };
     for (let attempt=0;attempt<90;attempt++) {
       if (web.exitCode !== null) throw new Error('isolated Next server exited');
-      try {if ((await fetch(url+'/transfers')).ok) return {url,close,policyService,previews,currentPolicy};} catch { /* starting */ }
+      try {if ((await fetch(url+'/login')).ok) return {url,close,policyService,previews,currentPolicy,loginAdmin};} catch { /* starting */ }
       await delay(150);
     }
     throw new Error('isolated Next server did not become ready');

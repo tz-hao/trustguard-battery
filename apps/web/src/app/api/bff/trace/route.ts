@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { callBackendApi } from '@/lib/server/api-client';
 import { checkIpRateLimit } from '@/lib/server/rate-limit';
-import { getSessionActor } from '@/lib/server/session';
+import { callSessionApi, getSessionActor } from '@/lib/server/session';
 import type { BatteryAssetView } from '@/lib/types';
 
 export async function GET(req: NextRequest) {
@@ -12,7 +11,7 @@ export async function GET(req: NextRequest) {
   const assetId = req.nextUrl.searchParams.get('assetId')?.trim();
 
   if (batchId) {
-    const traceRes = await callBackendApi<{
+    const traceRes = await callSessionApi<{
       batchId: string;
       current: { packIds: string[]; paths: { cellId: string; moduleId: string; packId: string; edgeIds: string[]; historical: boolean }[] };
       historical: { packIds: string[]; paths: { cellId: string; moduleId: string; packId: string; edgeIds: string[]; historical: boolean }[] };
@@ -26,7 +25,7 @@ export async function GET(req: NextRequest) {
 
     if (traceRes.status !== 200) return NextResponse.json(traceRes.data, { status: traceRes.status });
 
-    const batchesRes = await callBackendApi<{ batches: { id: string; makerMSP: string; materialLotIds: string[]; cells: BatteryAssetView[] }[] }>(
+    const batchesRes = await callSessionApi<{ batches: { id: string; makerMSP: string; materialLotIds: string[]; cells: BatteryAssetView[] }[] }>(
       name,
       'GET',
       '/overview/batches',
@@ -34,10 +33,13 @@ export async function GET(req: NextRequest) {
     const batchMeta = batchesRes.status === 200 ? batchesRes.data.batches.find(b => b.id === batchId) ?? null : null;
 
     // Collect module assets referenced in paths
-    const moduleIds = [...new Set(traceRes.data.historical.paths.map(p => p.moduleId))];
+    const moduleIds = [...new Set([
+      ...traceRes.data.historical.paths.map(p => p.moduleId),
+      ...(batchMeta?.cells ?? []).flatMap(cell => cell.parentId ? [cell.parentId] : []),
+    ])];
     const modules = await Promise.all(
       moduleIds.map(async mId => {
-        const r = await callBackendApi<BatteryAssetView>(name, 'GET', `/assets/${encodeURIComponent(mId)}`);
+        const r = await callSessionApi<BatteryAssetView>(name, 'GET', `/assets/${encodeURIComponent(mId)}`);
         return r.status === 200 ? r.data : null;
       }),
     );
@@ -51,22 +53,22 @@ export async function GET(req: NextRequest) {
   }
 
   if (assetId) {
-    const assetRes = await callBackendApi<BatteryAssetView>(name, 'GET', `/assets/${encodeURIComponent(assetId)}`);
+    const assetRes = await callSessionApi<BatteryAssetView>(name, 'GET', `/assets/${encodeURIComponent(assetId)}`);
     if (assetRes.status !== 200) return NextResponse.json(assetRes.data, { status: assetRes.status });
 
     if (req.nextUrl.searchParams.get('view') === 'forward') {
       if (assetRes.data.type !== 'CELL') return NextResponse.json({ code: 'CELL_REQUIRED' }, { status: 400 });
-      const path = await callBackendApi<{asset: BatteryAssetView; ancestors: BatteryAssetView[]}>(name, 'GET', `/assets/${encodeURIComponent(assetId)}/ancestry`);
+      const path = await callSessionApi<{asset: BatteryAssetView; ancestors: BatteryAssetView[]}>(name, 'GET', `/assets/${encodeURIComponent(assetId)}/ancestry`);
       if (path.status !== 200) return NextResponse.json(path.data, { status: path.status });
       return NextResponse.json({ mode: 'asset', asset: path.data.asset, ancestry: path.data.ancestors });
     }
 
     const [snapshotRes, edgesRes, inspectionsRes] = await Promise.all([
       assetRes.data.type === 'PACK'
-        ? callBackendApi<{ hash: string; assets: BatteryAssetView[] }>(name, 'GET', `/assets/${encodeURIComponent(assetId)}/snapshot`)
+        ? callSessionApi<{ hash: string; assets: BatteryAssetView[] }>(name, 'GET', `/assets/${encodeURIComponent(assetId)}/snapshot`)
         : Promise.resolve(null),
-      callBackendApi(name, 'GET', `/assets/${encodeURIComponent(assetId)}/assembly-history`),
-      callBackendApi(name, 'GET', `/assets/${encodeURIComponent(assetId)}/inspections`),
+      callSessionApi(name, 'GET', `/assets/${encodeURIComponent(assetId)}/assembly-history`),
+      callSessionApi(name, 'GET', `/assets/${encodeURIComponent(assetId)}/inspections`),
     ]);
 
     return NextResponse.json({

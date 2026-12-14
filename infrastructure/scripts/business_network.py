@@ -156,6 +156,9 @@ def compose():
                 "CORE_PEER_MSPCONFIGPATH": "/etc/hyperledger/fabric/msp", "CORE_PEER_TLS_ENABLED": "true", "CORE_PEER_TLS_CERT_FILE": "/etc/hyperledger/fabric/tls/server.crt",
                 "CORE_PEER_TLS_KEY_FILE": "/etc/hyperledger/fabric/tls/server.key", "CORE_PEER_TLS_ROOTCERT_FILE": "/etc/hyperledger/fabric/tls/ca.crt",
                 "CORE_OPERATIONS_LISTENADDRESS": "0.0.0.0:9444", "CORE_VM_ENDPOINT": "unix:///host/var/run/docker.sock", "CORE_VM_DOCKER_HOSTCONFIG_NETWORKMODE": NETWORK,
+                # Fabric reads chaincode.keepalive as integer seconds. Keep idle streams active
+                # before the Go shim's 60s transport ping, without changing gRPC limits.
+                "CORE_CHAINCODE_KEEPALIVE": "30",
                 "CORE_CHAINCODE_BUILDER": f"ghcr.io/hyperledger/fabric-ccenv:{FABRIC}", "CORE_CHAINCODE_GOLANG_RUNTIME": f"ghcr.io/hyperledger/fabric-baseos:{FABRIC}"}}
     services["orderer"] = {"container_name": "orderer.battery.local", "hostname": "orderer.battery.local", "image": f"ghcr.io/hyperledger/fabric-orderer:{FABRIC}",
         "command": ["orderer"], "networks": {"business": {"aliases": ["orderer.battery.local"]}}, "ports": [ports(17050,7050), ports(17053,7053), ports(17443,9443)],

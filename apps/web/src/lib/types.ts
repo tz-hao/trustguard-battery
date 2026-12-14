@@ -1,12 +1,26 @@
 export type OrganizationMSP = 'CellOrgMSP' | 'PackOrgMSP' | 'LabOrgMSP' | 'RecycleOrgMSP';
 
 export interface PublicIdentity {
+  workspace?: "business" | "management";
+  taskAsset?: string;
+  /** Configured same-organization task identities. The server still checks each pack on entry. */
+  taskAccess?: { custodian?: string; operator?: string };
+  receiptScope?: string;
   name: string;
   mspId: OrganizationMSP;
   role: string;
   orgLabel: string;
   roleLabel: string;
   fingerprintPrefix: string;
+}
+
+export interface PolicyData {
+  version: number;
+  requiredOrgs: string[];
+  highRiskOrgs: string[];
+  maxRiskSeconds: number;
+  releaseSeconds: number;
+  simulationOnly: boolean;
 }
 
 export interface ServiceAge {
@@ -29,6 +43,9 @@ export interface BatteryAssetView {
   holderMSP: OrganizationMSP;
   simulation: boolean;
   manufacturedAt: string;
+  registeredAt?: string | null;
+  retestPending?: boolean;
+  supplyParentId?: string | null;
   manufactureSourceHash?: string;
   designLifeMonths: number | null;
   specSourceHash?: string;
@@ -114,11 +131,63 @@ export interface HealthDataView {
   asOf: string;
 }
 
-export const ORG_LABELS: Record<string, string> = {
-  CellOrgMSP: '电芯制造企业 (CellOrg)',
-  PackOrgMSP: 'PACK 装配企业 (PackOrg)',
-  LabOrgMSP: '第三方检测机构 (LabOrg)',
-  RecycleOrgMSP: '退役回收企业 (RecycleOrg)',
+export const ORG_PROFILES: {
+  mspId: OrganizationMSP;
+  shortName: string;
+  name: string;
+  tagline: string;
+  logo: string;
+  loginTitle: string;
+  loginSummary: string;
+}[] = [
+  {
+    mspId: 'CellOrgMSP',
+    logo: 'cell',
+    loginTitle: '电芯生产企业',
+    loginSummary: '电芯建档 · 供货授权',
+    shortName: '电芯制造企业',
+    name: '电芯制造企业 (CellOrg)',
+    tagline: '负责原料与电芯批次建档、24 位国标编码注册及供货授权',
+  },
+  {
+    mspId: 'PackOrgMSP',
+    logo: 'pack',
+    loginTitle: 'PACK 装配企业',
+    loginSummary: '模组装配 · 电池放行',
+    shortName: 'PACK 装配企业',
+    name: 'PACK 装配企业 (PackOrg)',
+    tagline: '负责模组与电池包成组装配、放行申报、装车运维及对外交接',
+  },
+  {
+    mspId: 'LabOrgMSP',
+    logo: 'lab',
+    loginTitle: '第三方检测机构',
+    loginSummary: '质量检测 · 独立复检',
+    shortName: '第三方检测机构',
+    name: '第三方检测机构 (LabOrg)',
+    tagline: '负责独立质检报告签发、健康度监测、风险复核与合规审计',
+  },
+  {
+    mspId: 'RecycleOrgMSP',
+    logo: 'recycle',
+    loginTitle: '回收处理企业',
+    loginSummary: '退役交接 · 回收处置',
+    shortName: '退役回收企业',
+    name: '退役回收企业 (RecycleOrg)',
+    tagline: '负责退役电池包签收交接、入库接收及报废终态核销',
+  },
+];
+
+export const ORG_LABELS: Record<string, string> = Object.fromEntries(ORG_PROFILES.map(org => [org.mspId, org.name]));
+
+export function orgName(mspId: string) {
+  return ORG_PROFILES.find(org => org.mspId === mspId)?.shortName ?? mspId;
+}
+
+export const JOURNEY_LABELS = {
+  register: '电池包建档', source: '电芯来源', echelon: '梯次利用建档', assembly: '模组装入电池包',
+  inspection: '电池包检测签发', componentInspection: '组件检测签发', transfer: '持有权交接',
+  recycling: '回收接收确认', scrap: '报废确认',
 };
 
 export const ROLE_LABELS: Record<string, string> = {
@@ -161,7 +230,7 @@ export const PRODUCT_TYPE_LABELS: Record<string, string> = {
   PACK: '动力电池包 (PACK)',
 };
 
-export const ACTION_LABELS: Record<string, string> = {
+const ACTION_LABELS: Record<string, string> = {
   Initialize: '初始化账本基线',
   RegisterMaker: '登记制造企业映射',
   RegisterMaterialLot: '登记上游原料批次',
@@ -199,7 +268,7 @@ export const ACTION_LABELS: Record<string, string> = {
   AnchorAudit: '锚定安全审计摘要',
 };
 
-export const STAGE_LABELS: Record<string, string> = {
+const STAGE_LABELS: Record<string, string> = {
   'ledger-verified': '已上链核实',
   committed: '已写入区块',
   submitted: '已提交排序',
@@ -314,3 +383,5 @@ export function shortHash(value: string | null | undefined, left = 10, right = 6
   if (value.length <= left + right + 3) return value;
   return `${value.slice(0, left)}...${value.slice(-right)}`;
 }
+
+export type HandoffObjectDigests = Record<'transfer' | 'pack', { before: string; after: string }>;

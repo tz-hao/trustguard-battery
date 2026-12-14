@@ -3,7 +3,7 @@ import https from 'node:https';
 import path from 'node:path';
 import { NextResponse } from 'next/server';
 import { getRuntimeDir } from '@/lib/server/api-client';
-import { verifyCsrf } from '@/lib/server/session';
+import { getSessionActor, verifyCsrf } from '@/lib/server/session';
 
 interface OperationEventInput {
   actor_msp: string;
@@ -83,6 +83,8 @@ function callRiskOperations(payload: { as_of: string; operations: OperationEvent
 export async function POST(request: Request) {
   const csrf = verifyCsrf(request);
   if (csrf) return csrf;
+  const { identity } = await getSessionActor();
+  if (identity.role !== 'admin') return NextResponse.json({ code: 'FORBIDDEN' }, { status: 403 });
 
   const body = (await request.json().catch(() => ({}))) as { scenario?: 'normal' | 'collusion' };
   const scenario = body.scenario === 'collusion' ? 'collusion' : 'normal';

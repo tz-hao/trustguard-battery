@@ -2,9 +2,14 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
-const BASE = process.env.TRUSTGUARD_WEB_URL ?? 'http://127.0.0.1:3100';
-const CONCURRENCY_LEVELS = [1, 5, 10, 20];
-const TOTAL_PER_STAGE = 25;
+const url = new URL(process.env.TRUSTGUARD_WEB_URL ?? 'http://127.0.0.1:3100');
+if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || !['http:', 'https:'].includes(url.protocol)) {
+  throw new Error('Use a local TrustGuard test site');
+}
+const BASE = url.origin;
+const smoke = process.argv.includes('--smoke');
+const CONCURRENCY_LEVELS = smoke ? [1, 2] : [1, 5, 10, 20];
+const sessions = [];
 
 function percentile(sorted, p) {
   if (!sorted.length) return 0;
@@ -12,17 +17,23 @@ function percentile(sorted, p) {
   return Number(sorted[idx].toFixed(2));
 }
 
-async function actorCookie(actorName) {
-  const res = await fetch(`${BASE}/api/bff/session`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', origin: BASE },
-    body: JSON.stringify({ actorName }),
+async function session(data, cookie) {
+  return fetch(BASE + '/api/bff/session', {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+    headers: { 'content-type': 'application/json', origin: BASE, ...(cookie ? { cookie } : {}) },
+    body: JSON.stringify(data),
   });
-  const setCookie = res.headers.get('set-cookie');
-  return setCookie ? setCookie.split(';')[0] : '';
 }
 
-async function runStage(targetUrl, concurrency, totalRequests, cookie) {
+async function actorCookie(actorName) {
+  const res = await session({ intent: 'login', actorName });
+  const cookie = res.headers.get('set-cookie')?.split(';')[0];
+  if (cookie) sessions.push(cookie);
+  if (!res.ok || !cookie || (await res.json()).actor?.name !== actorName) throw new Error('Test login failed');
+  return cookie;
+}
+
+async function runStage(targetUrl, concurrency, totalRequests, cookie, valid) {
   const latencies = [];
   let ok = 0;
   let rateLimited429 = 0;
@@ -36,11 +47,11 @@ async function runStage(targetUrl, concurrency, totalRequests, cookie) {
       if (idx >= totalRequests) return;
       const t0 = performance.now();
       try {
-        const res = await fetch(targetUrl, cookie ? { headers: { cookie } } : undefined);
-        await res.arrayBuffer();
+        const res = await fetch(targetUrl, { headers: { cookie }, redirect:'error', signal:AbortSignal.timeout(15000) });
+        const data = await res.json().catch(() => null);
         const elapsed = performance.now() - t0;
         latencies.push(elapsed);
-        if (res.status >= 200 && res.status < 300) ok++;
+        if (res.status === 200 && data && valid(data)) ok++;
         else if (res.status === 429) rateLimited429++;
         else failed++;
       } catch {
@@ -71,69 +82,68 @@ async function runStage(targetUrl, concurrency, totalRequests, cookie) {
 }
 
 async function main() {
-  const viewerCookie = await actorCookie('cell-viewer');
-  const packCookie = await actorCookie('pack-viewer');
-  const recycleCookie = await actorCookie('recycle-viewer');
-  const labCookie = await actorCookie('lab-viewer');
-
-  const assetsRes = await fetch(`${BASE}/api/bff/assets`, { headers: { cookie: viewerCookie } });
-  const assetsJson = await assetsRes.json();
-  const sampleCode = assetsJson.assets?.[0]?.code ?? 'DMAPB010000001E114616111';
-
+  const cellCookie = await actorCookie('cell-manufacturer');
+  const packCookie = await actorCookie('pack-operator');
+  const recycleCookie = await actorCookie('recycle-custodian');
+  const assetsRes = await fetch(BASE + '/api/bff/assets', {
+    headers: { cookie: packCookie }, redirect:'error', signal:AbortSignal.timeout(15000),
+  });
+  if (!assetsRes.ok) throw new Error('Test catalog unavailable');
+  const sampleCode = (await assetsRes.json()).assets?.find(a => a.type === 'PACK' && a.code)?.code;
+  if (!sampleCode) throw new Error('No visible PACK');
+  const catalogOk = data => Array.isArray(data.assets);
   const targets = [
-    {
-      name: 'bff_assets_index',
-      path: '/api/bff/assets',
-      desc: 'PostgreSQL 资产台账读取 (via BFF, within 120 req/min/actor limit)',
-      cookie: viewerCookie,
-    },
-    {
-      name: 'bff_battery_fabric_query',
-      path: `/api/bff/battery?code=${encodeURIComponent(sampleCode)}`,
-      desc: '24位码按码实时查询链码+健康+生命周期 (via BFF mTLS -> Fabric)',
-      cookie: packCookie,
-    },
-    {
-      name: 'bff_dashboard_summary',
-      path: '/api/bff/dashboard',
-      desc: '安全驾驶舱综合统计与拓扑接口 (via BFF mTLS)',
-      cookie: recycleCookie,
-    },
+    {name:'bff_assets_index', path:'/api/bff/assets', cookie:cellCookie, valid:catalogOk},
+    {name:'bff_battery_fabric_query', path:'/api/bff/battery', cookie:packCookie,
+      // A PACK lookup makes nine API reads. Separate that budget from the single-read lists.
+      query:'?code='+encodeURIComponent(sampleCode), limit:3,
+      valid:data => data.registered && data.battery?.code === sampleCode &&
+        Array.isArray(data.history) && !Object.values(data.evidenceReadErrors ?? {}).some(Boolean)},
+    {name:'bff_transfers', path:'/api/bff/transfers', cookie:recycleCookie,
+      valid:data => Array.isArray(data.transfers) && Array.isArray(data.packs)},
   ];
-
   const results = [];
-  for (const t of targets) {
+  for (const target of targets) {
     const stages = [];
-    for (const c of CONCURRENCY_LEVELS) {
-      stages.push(await runStage(`${BASE}${t.path}`, c, TOTAL_PER_STAGE, t.cookie));
+    const total = target.limit ?? 25;
+    for (const level of new Set(CONCURRENCY_LEVELS.map(n => Math.min(n, total)))) {
+      const stage = await runStage(BASE + target.path + (target.query ?? ''), level,
+        smoke ? level : total, target.cookie, target.valid);
+      stages.push(stage);
+      if (stage.ok !== stage.totalRequests) process.exitCode = 1;
     }
-    const cleanStages = stages.map(s => s);
-    results.push({ name: t.name, path: t.path, desc: t.desc, stages: cleanStages });
-    const last = cleanStages.at(-1);
-    console.log(`[BENCH] ${t.name}: c=20 rps=${last.rps}, p50=${last.p50Ms}ms, p95=${last.p95Ms}ms, ok=${last.ok}/${last.totalRequests}`);
+    results.push({ name: target.name, path: target.path, stages });
+    const last = stages.at(-1);
+    console.log(target.name, stages.map(s => s.ok + '/' + s.totalRequests).join(' '),
+      smoke ? '' : 'p95=' + last.p95Ms + 'ms');
   }
-
-  // Dedicated Rate-Limit Verification: burst 135 GETs under lab-viewer (>120/min threshold)
-  const burst = await runStage(`${BASE}/api/bff/assets`, 20, 135, labCookie);
-  console.log(`[RATE_LIMIT_CHECK] burst=135 -> ok=${burst.ok}, HTTP429=${burst.rateLimited429}`);
-
+  if (smoke) return; // Only nine measured reads. No burst or report overwrite.
+  const labCookie = await actorCookie('lab-inspector');
+  const burst = await runStage(BASE + '/api/bff/assets', 20, 135, labCookie, catalogOk);
+  console.log('[RATE_LIMIT_CHECK] ok=%d, HTTP429=%d, failed=%d', burst.ok, burst.rateLimited429, burst.failed);
+  if (!burst.rateLimited429 || burst.failed) process.exitCode = 1;
   const report = {
     generatedAt: new Date().toISOString(),
-    environment: 'local single-host WSL2 (4 Fabric peers + 1 Raft orderer + NestJS mTLS API + Next.js BFF)',
-    limitations: 'Local single-machine concurrency benchmark within API 120 reads/min/actor ceiling; not multi-host production capacity.',
-    totalPerStage: TOTAL_PER_STAGE,
-    concurrencyLevels: CONCURRENCY_LEVELS,
-    rateLimitThresholdPerActorMinute: 120,
-    rateLimitBurstProof: burst,
-    targets: results,
+    environment: 'local authenticated workbench',
+    limitations: 'Local single-host reads. Per-actor and per-IP limits apply. This does not measure production capacity.',
+    concurrencyLevels: CONCURRENCY_LEVELS, rateLimitBurstProof: burst, targets: results,
   };
-
   const outFile = path.resolve(import.meta.dirname, '../../docs/reports/concurrency-benchmark.json');
   await writeFile(outFile, JSON.stringify(report, null, 2) + '\n');
-  console.log(`Concurrency benchmark saved to ${outFile}`);
+  console.log('Updated docs/reports/concurrency-benchmark.json');
 }
 
-main().catch(err => {
-  console.error(err);
-  process.exit(1);
-});
+try {
+  await main();
+} catch {
+  console.error('Local test failed. Check the local site, role sessions and PACK catalog.');
+  process.exitCode = 1;
+} finally {
+  for (const cookie of sessions) {
+    const closed = await session({logout:true}, cookie).catch(() => null);
+    if (!closed?.ok) {
+      console.error('Test session logout failed');
+      process.exitCode = 1;
+    }
+  }
+}

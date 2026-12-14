@@ -1,8 +1,10 @@
 'use client';
 import { useState } from 'react';
 import { Download, FileJson, Upload } from 'lucide-react';
+import { useIdentity } from './IdentityProvider';
 
 export function MesImport() {
+  const { capabilities } = useIdentity();
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
@@ -46,12 +48,14 @@ export function MesImport() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {[
+          {(capabilities.canCreateBatch ? [
             { href: '/examples/mes-production.json', label: '生产示例' },
-            { href: '/examples/mes-pack-products.json', label: '模组与包建档' },
             { href: '/examples/mes-supply.json', label: '供货授权' },
+          ] : capabilities.canBindAssembly ? [
             { href: '/examples/mes-assembly.json', label: '装配示例' },
-          ].map(ex => (
+          ] : capabilities.canRegisterAnyAsset ? [
+            { href: '/examples/mes-pack-products.json', label: '模组与包建档' },
+          ] : []).map(ex => (
             <a
               key={ex.href}
               href={ex.href}

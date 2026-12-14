@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes, sign, verify, type KeyObject } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson, sha256 } from './config.js';
 
 export interface ReportBinding { id: string; assetId: string; plaintextHash: string; version: number }
@@ -24,6 +25,18 @@ export interface KeyPermit { reportId: string; actorMSP: string; actorRole: stri
 export function signPermit(claims: KeyPermit, key: KeyObject): { claims: KeyPermit; signature: string } {
   return { claims, signature: sign(null, Buffer.from(canonicalJson(claims)), key).toString('base64') };
 }
+// A different host can be a fraction of a second ahead. Never allow an early or expired permit.
+// Only a correctly signed, otherwise valid permit can consume the bounded wait.
+export async function permitReady(claims: KeyPermit, signature: string, publicKey: KeyObject,
+  clock:()=>number = Date.now, wait:(ms:number)=>Promise<void> = delay): Promise<boolean> {
+  const now = clock(), issued = Date.parse(claims.issuedAt);
+  if (issued > now) {
+    if (issued-now > 1500 || !verifyPermit(claims, signature, publicKey, issued)) return false;
+    await wait(issued-now);
+  }
+  return verifyPermit(claims, signature, publicKey, clock());
+}
+
 export function verifyPermit(claims: KeyPermit, signature: string, publicKey: KeyObject, now = Date.now()): boolean {
   const issued = Date.parse(claims.issuedAt), expires = Date.parse(claims.expiresAt);
   return Number.isFinite(issued) && Number.isFinite(expires) && issued <= now && expires > now && expires - issued <= 30000

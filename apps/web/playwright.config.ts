@@ -4,7 +4,7 @@ export default defineConfig({
   testDir: './tests',
   timeout: 45_000,
   retries: 0,
-  reporter: [['list']],
+  reporter: [['./tests/safe-reporter.ts']],
   use: {
     baseURL: process.env.TRUSTGUARD_WEB_URL ?? 'http://127.0.0.1:3100',
     headless: true,

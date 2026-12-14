@@ -67,7 +67,7 @@ export function listPublicIdentities(): PublicIdentity[] {
     mspId: i.mspId,
     role: i.role,
     orgLabel: ORG_LABELS[i.mspId] ?? i.mspId,
-    roleLabel: ROLE_LABELS[i.role] ?? i.role,
+    roleLabel: i.name === 'lab-auditor' ? '独立复检与审计员' : ROLE_LABELS[i.role] ?? i.role,
     fingerprintPrefix: i.clientFingerprint.slice(0, 17),
   }));
 }
@@ -75,7 +75,7 @@ export function listPublicIdentities(): PublicIdentity[] {
 export function resolveActorName(candidate?: string | null): string {
   const { byName } = getRuntime();
   if (candidate && byName.has(candidate)) return candidate;
-  return byName.has('cell-viewer') ? 'cell-viewer' : getRuntime().identities[0].name;
+  throw new Error('UNKNOWN_WORKSPACE_IDENTITY');
 }
 
 export function getPublicIdentity(actorName: string): PublicIdentity {
@@ -128,6 +128,7 @@ export async function callBackendApi<T = unknown>(
   method: 'GET' | 'POST',
   route: string,
   body?: unknown,
+  sessionDigest?: string,
 ): Promise<ApiResponse<T>> {
   const baseUrl = process.env.TRUSTGUARD_API_BASE_URL ?? 'https://localhost:13000/api/v1';
   const agent = getAgent(actorName);
@@ -138,10 +139,9 @@ export async function callBackendApi<T = unknown>(
       {
         method,
         agent,
-        timeout: 45000,
-        headers: payload
-          ? { 'content-type': 'application/json', 'content-length': payload.byteLength }
-          : undefined,
+        timeout: route === '/batch-investigations/advance' ? 75000 : 45000,
+        headers: { ...(payload && { 'content-type': 'application/json', 'content-length': payload.byteLength }),
+          ...(sessionDigest && { 'x-tg-session': sessionDigest }) },
       },
       res => {
         const chunks: Buffer[] = [];

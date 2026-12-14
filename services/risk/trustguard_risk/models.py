@@ -37,6 +37,7 @@ class Measurement(StrictModel):
 
 
 class QualityRequest(StrictModel):
+    include_reference: bool = False
     measurements: list[Measurement] = Field(min_length=1, max_length=1000)
 
 

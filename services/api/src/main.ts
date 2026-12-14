@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import {publishPlatformSummary} from './platform-summary.js';
 import { Catch, Module, type ArgumentsHost, type ExceptionFilter, HttpException } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -22,6 +23,8 @@ import { OverviewService } from './overview.js';
 import { AiService } from './ai.js';
 import { ScanService } from './scans.js';
 import { AiController } from './ai-controller.js';
+import { BatchInvestigationController } from './batch-investigation-controller.js';
+import { BatchInvestigations } from './batch-investigation.js';
 
 @Catch()
 class SafeExceptionFilter implements ExceptionFilter {
@@ -53,10 +56,12 @@ async function main() {
   const policies=new PolicyService(database,fabric);
   const healthService=new HealthService(database,fabric,internal);
   const overview = new OverviewService(database, fabric, internal, config.identities, config.channel);
-  const ai = new AiService(database, fabric, audit);
+  const ai = new AiService(database, fabric);
   await files.check();
-  @Module({ controllers: [BatteryController, AiController], providers: [
+  @Module({ controllers: [BatteryController, AiController, BatchInvestigationController], providers: [
+    { provide: BatchInvestigations, useValue: new BatchInvestigations(database,fabric,trace,internal) },
     { provide: FabricService, useValue: fabric }, { provide: TransactionService, useValue: transactions }, { provide: RiskService, useValue: risk },
+    { provide: AuditService, useValue: audit },
     { provide: FileService, useValue: files },
     { provide: IngestionService, useValue: ingestion },
     { provide: TraceService, useValue: trace },
@@ -75,9 +80,10 @@ async function main() {
   SwaggerModule.setup('api/docs', app, spec, { ui: false, raw: ['json'] });
   await app.listen(config.port, '127.0.0.1');
   console.log(`Local mTLS API ready on port ${config.port}; server certificate ${fingerprint(config.tls.cert)}`);
+  const stopPlatformSummary=publishPlatformSummary(database,config);
   let closing = false;
   const close = async () => {
-    if (closing) return; closing = true;
+    if (closing) return; closing = true; stopPlatformSummary();
     await app.close(); await fabric.close(); internal.close(); files.close(); await database.close();
   };
   process.once('SIGINT', () => { void close(); });

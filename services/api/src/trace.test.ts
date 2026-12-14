@@ -13,3 +13,15 @@ test('batch trace includes overlapping history and excludes temporally impossibl
   assert.deepEqual(affectedPacks([cell],[cell,module,old,future],edges,false).packIds,[]);
   assert.deepEqual(affectedPacks([cell],[future,old,module,cell],[...edges].reverse(),true),affectedPacks([cell],[cell,module,old,future],edges,true));
 });
+
+test('boundary at a shared timestamp uses block order and marks an unresolved in-block boundary',()=>{
+  const cell={id:'c',type:'CELL'} as Asset, module={id:'m',type:'MODULE'} as Asset, pack={id:'p',type:'PACK'} as Asset;
+  const at='2026-02-01T12:00:00Z';
+  const cellEdge:AssemblyEdge={id:'cm',parentId:'m',childId:'c',activeFrom:at,activeTo:at,revision:1,txId:'cm',fromBlock:'10',toBlock:'20'};
+  const packEdge:AssemblyEdge={id:'mp',parentId:'p',childId:'m',activeFrom:at,activeTo:null,revision:1,txId:'mp',fromBlock:'19'};
+  const trace=(fromBlock:string)=>affectedPacks([cell],[cell,module,pack],[cellEdge,{...packEdge,fromBlock}],true);
+  assert.deepEqual(trace('19').packIds,['p']);
+  assert.deepEqual(trace('21').packIds,[]);
+  assert.deepEqual(trace('20').packIds,[]);
+  assert.equal(trace('20').uncertainPaths.length,1);
+});

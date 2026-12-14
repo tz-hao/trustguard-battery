@@ -1,6 +1,8 @@
 import {HttpException} from '@nestjs/common';
 import {z} from 'zod';
+import type { PoolClient } from 'pg';
 import {Database} from './database.js';
+import { importReceipt } from './import-receipts.js';
 import {FabricService} from './gateway.js';
 import {InternalClient} from './internal-client.js';
 import {canonicalJson,sha256} from './config.js';
@@ -15,24 +17,28 @@ export class HealthService{
   async ingest(actor:AuthenticatedActor,body:unknown){
     if(actor.identity.mspId!=='LabOrgMSP'||actor.identity.role!=='inspector')throw new HttpException({code:'FORBIDDEN'},403);
     const {requestId,...input}=schema.parse(body),payloadHash=sha256(canonicalJson({kind:'health',...input}));
-    const replay=await this.db.pool.query('SELECT payload_hash,result FROM import_receipts WHERE actor_hash=$1 AND request_id=$2',[actor.actorHash,requestId]);
-    if(replay.rows[0]){if(replay.rows[0].payload_hash!==payloadHash)throw new HttpException({code:'IDEMPOTENCY_CONFLICT'},409);return replay.rows[0].result;}
+    const receipt = importReceipt(this.db, actor.actorHash, requestId, payloadHash);
+    async function checkSnapshot(client: Pick<PoolClient, 'query'>, sourceHash: unknown) {
+      const row = await client.query('SELECT 1 FROM health_snapshots WHERE id=$1 AND asset_id=$2 AND source_hash=$3',
+        [input.id,input.assetId,sourceHash]);
+      if (!row.rowCount) throw new HttpException({code:'HEALTH_VERSION_CONFLICT'},409);
+    }
+    const replay = await receipt.previous();
+    if (replay) {
+      await checkSnapshot(this.db.pool, replay.sourceHash);
+      return replay;
+    }
     const verified=await this.internal.post<Record<string,unknown>&{sourceHash:string}>(process.env.TRUSTGUARD_RISK_URL??'https://localhost:18000','/ingestion/health',input);
     const asset=await this.fabric.query<Asset>(actor.identity,'asset',input.assetId);
     if(asset.simulation!==input.simulation||Date.parse(input.measuredAt)<Date.parse(asset.manufacturedAt+'T00:00:00Z'))throw new HttpException({code:'HEALTH_ASSET_MISMATCH'},400);
-    const client=await this.db.pool.connect();
-    try{
-      await client.query('BEGIN');await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',[actor.actorHash+':'+requestId]);
-      const previous=await client.query('SELECT payload_hash,result FROM import_receipts WHERE actor_hash=$1 AND request_id=$2',[actor.actorHash,requestId]);
-      if(previous.rows[0]){if(previous.rows[0].payload_hash!==payloadHash)throw new HttpException({code:'IDEMPOTENCY_CONFLICT'},409);await client.query('COMMIT');return previous.rows[0].result;}
-      const existing=await client.query('SELECT source_hash FROM health_snapshots WHERE id=$1',[input.id]);
-      if(existing.rows[0]&&existing.rows[0].source_hash!==verified.sourceHash)throw new HttpException({code:'HEALTH_VERSION_CONFLICT'},409);
-      await client.query('INSERT INTO health_snapshots(id,asset_id,measured_at,source_hash,body,signer_msp) VALUES($1,$2,$3,$4,$5::jsonb,$6) ON CONFLICT DO NOTHING',
+    return receipt.commit(async client => {
+      const inserted = await client.query(
+        'INSERT INTO health_snapshots(id,asset_id,measured_at,source_hash,body,signer_msp) VALUES($1,$2,$3,$4,$5::jsonb,$6) ON CONFLICT DO NOTHING',
         [input.id,input.assetId,input.measuredAt,verified.sourceHash,JSON.stringify(verified),actor.identity.mspId]);
-      const result={requestId,id:input.id,sourceHash:verified.sourceHash,stored:true,ledgerAnchored:false};
-      await client.query('INSERT INTO import_receipts(actor_hash,request_id,payload_hash,result) VALUES($1,$2,$3,$4::jsonb)',[actor.actorHash,requestId,payloadHash,JSON.stringify(result)]);
-      await client.query('COMMIT');return result;
-    }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+      // A conflicting insert can have committed while this one was waiting.
+      if (!inserted.rowCount) await checkSnapshot(client, verified.sourceHash);
+      return {id:input.id, sourceHash:verified.sourceHash, stored:true, ledgerAnchored:false};
+    });
   }
   async latest(actor:AuthenticatedActor,code:string){
     const asset=await this.fabric.query<Asset>(actor.identity,'battery',code);

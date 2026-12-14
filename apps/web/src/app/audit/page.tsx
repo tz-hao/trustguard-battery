@@ -2,22 +2,23 @@
 
 import React, { Suspense, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
+import { canAccessRoute } from '@/lib/permissions';
 import Link from 'next/link';
 import {
-  CheckCircle2,
-  Database,
   FileSearch,
-  Lock,
   RefreshCw,
   Search,
-  ShieldCheck,
-  XCircle,
 } from 'lucide-react';
 import { useIdentity } from '@/components/IdentityProvider';
 import { EmptyState, HashChip, OrgBadge, OverviewLoadNotice, PageBanner, SectionHeader, StagePill } from '@/components/Badges';
-import { PaginationBar } from '@/components/Visuals';
-import { AuditAnalyticsStrip } from '@/components/DataCharts';
-import { ERROR_DESCRIPTIONS, formatActionLabel, formatDateTime } from '@/lib/types';
+import './audit.css';
+import { useListMotion } from '@/components/useListMotion';
+import { PaginationBar, SlideDrawer } from '@/components/Visuals';
+import { AuditAnalyticsStrip } from './AuditAnalyticsStrip';
+import { AuditSources, type AuditSource } from './AuditSources';
+import { CorrectionInbox, type CorrectionReview } from '@/components/CorrectionInbox';
+import { eventReasons } from '@/lib/platform-events';
+import { formatActionLabel, formatDateTime } from '@/lib/types';
 import { useOverview } from '@/lib/use-overview';
 
 interface TxRecord {
@@ -72,6 +73,7 @@ interface AuditPayload {
   securityLogs: SecurityLogRecord[];
   auditBatches: AuditBatchRecord[];
   auditorRoleActive: boolean;
+  corrections?: CorrectionReview[];
   ledgerAudits: LedgerAuditRecord[];
 }
 
@@ -85,9 +87,21 @@ function AuditRoute() {
 }
 
 function AuditView({ batch }: { batch: string }) {
-  const { actor, roleScoped, switchActor, switching } = useIdentity();
+  const { actor, switching } = useIdentity();
   const { data, error, loading, load } = useOverview<AuditPayload>('/api/bff/audit' + (batch ? '?batch=' + encodeURIComponent(batch) : ''), switching ? undefined : actor?.name);
-  const [tab, setTab] = useState<'tx' | 'logs' | 'batches'>(batch ? 'batches' : 'tx');
+  const source = useSearchParams().get('source');
+  const tab: AuditSource = source === 'logs' || source === 'batches' || source === 'tx'
+    ? source : batch ? 'batches' : 'tx';
+  function setTab(next: AuditSource) {
+    if (tab === next) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set('source', next);
+    window.history.replaceState(null, '', url);
+    setSelectedReqId(null);
+    setQuery('');
+    setTxPage(1);
+    setLogPage(1);
+  }
   const ledgerAudits = (data?.ledgerAudits ?? []).filter(a => !batch || (a.action === 'AnchorAudit' && a.resourceId === batch));
   const [stageFilter, setStageFilter] = useState<'ALL' | 'VERIFIED' | 'REJECTED'>('ALL');
   const [query, setQuery] = useState('');
@@ -95,6 +109,9 @@ function AuditView({ batch }: { batch: string }) {
   const [logPage, setLogPage] = useState(1);
   const pageSize = 8;
 
+  const txRows = useListMotion<HTMLTableSectionElement>();
+  const logRows = useListMotion<HTMLTableSectionElement>();
+  const batchRows = useListMotion<HTMLDivElement>();
   const [selectedReqId, setSelectedReqId] = useState<string | null>(null);
 
   const verifiedTxCount = data?.transactions.filter(t => t.stage === 'ledger-verified').length ?? 0;
@@ -126,6 +143,8 @@ function AuditView({ batch }: { batch: string }) {
     );
   });
 
+  const batches = (data?.auditBatches ?? []).filter(b => !q ||
+    [b.id,b.signerMSP,b.blockNumber,b.stage,b.digest,b.txId].join(' ').toLowerCase().includes(q));
   const txTotalPages = Math.max(1, Math.ceil(filteredTx.length / pageSize));
   const safeTxPage = Math.min(txPage, txTotalPages);
   const pagedTx = filteredTx.slice((safeTxPage - 1) * pageSize, safeTxPage * pageSize);
@@ -135,119 +154,73 @@ function AuditView({ batch }: { batch: string }) {
   const pagedLogs = filteredLogs.slice((safeLogPage - 1) * pageSize, safeLogPage * pageSize);
 
   const selectedTx =
-    filteredTx.find(t => t.requestId === selectedReqId) ?? pagedTx[0] ?? filteredTx[0] ?? null;
+    pagedTx.find(t => t.requestId === selectedReqId) ?? null;
   const linkedLog = selectedTx
     ? data?.securityLogs.find(l => l.requestId === selectedTx.requestId) ?? null
     : null;
-  const linkedBatch = linkedLog?.auditBatchId
-    ? data?.auditBatches.find(b => b.id === linkedLog.auditBatchId) ?? null
-    : null;
+  const linkedBatch = data?.auditBatches.find(b =>
+    (linkedLog?.auditBatchId && b.id===linkedLog.auditBatchId) ||
+    (selectedTx?.action==='AnchorAudit' && (b.id===selectedTx.resourceId || (b.txId && b.txId===selectedTx.txId)))) ?? null;
 
   return (
     <div className="space-y-5">
       <PageBanner
-        title="区块链审计与交易取证中心"
+        title="区块链审计"
+        subtitle={batch ? '正在核对指定批次的链上摘要与签名记录。' : undefined}
         right={
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void load()}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-600 bg-[#17324f] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1e3e61]"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              刷新取证台账
-            </button>
-          </div>
+          <button type="button" onClick={()=>void load()} disabled={loading} className="work-secondary">
+            <RefreshCw className={loading?'animate-spin':''}/>
+            刷新取证台账
+          </button>
         }
       />
-
+      <AuditSources active={tab} onSelect={setTab}/>
       <OverviewLoadNotice loading={loading} error={error} hasData={Boolean(data)} onRetry={() => void load()} />
       {data && <>
-      {/* 4 Consensus & Forensics KPI Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="card-surface p-4">
-          <div className="flex items-center justify-between text-xs text-[#64748B]">
-            <span>账本核验通过</span>
-            <CheckCircle2 className="h-4 w-4 text-[#159B76]" />
-          </div>
-          <div className="mono mt-1.5 text-2xl font-bold text-[#159B76]">{verifiedTxCount}</div>
-        </div>
-
-        <div className="card-surface p-4">
-          <div className="flex items-center justify-between text-xs text-[#64748B]">
-            <span>拦截拒绝交易</span>
-            <XCircle className="h-4 w-4 text-[#DC5353]" />
-          </div>
-          <div className="mono mt-1.5 text-2xl font-bold text-[#DC5353]">{rejectedTxCount}</div>
-        </div>
-
-        <div className="card-surface p-4">
-          <div className="flex items-center justify-between text-xs text-[#64748B]">
-            <span>安全审计日志</span>
-            <ShieldCheck className="h-4 w-4 text-[#2563EB]" />
-          </div>
-          <div className="mono mt-1.5 text-2xl font-bold text-[#172B3A]">{data?.securityLogs.length ?? 0}</div>
-        </div>
-
-        <div className="card-surface p-4">
-          <div className="flex items-center justify-between text-xs text-[#64748B]">
-            <span>链上审计批次</span>
-            <Database className="h-4 w-4 text-[#0F9D8A]" />
-          </div>
-          <div className="mono mt-1.5 text-2xl font-bold text-[#0F9D8A]">
-            {data?.auditorRoleActive ? data.ledgerAudits.length : data?.auditBatches.length ?? 0}
-          </div>
-        </div>
-      </div>
-
-      {/* 锚定率环形图 + 交易动作双色柱状分布 */}
-      <AuditAnalyticsStrip
-        totalLogs={data.securityLogs.length}
-        anchoredLogs={data.securityLogs.filter(l => Boolean(l.anchoredTxId || l.auditBatchId)).length}
-        transactions={data.transactions}
-      />
+      {actor?.workspace==='management' && actor.role==='auditor' && data.corrections &&
+        <CorrectionInbox key={actor.name} actor={actor} rows={data.corrections} stale={loading || error !== null} refresh={load}/>}
+      <details className="audit-summary card-surface">
+        <summary>
+          <span>已核验 <strong>{verifiedTxCount}</strong></span>
+          <span>已拒绝 <strong data-warning={rejectedTxCount>0}>{rejectedTxCount}</strong></span>
+          <span>安全日志 <strong>{data.securityLogs.length}</strong></span>
+          <span>审计批次 <strong>{data.auditorRoleActive ? data.ledgerAudits.length : data.auditBatches.length}</strong></span>
+          <span className="audit-summary-action">统计图表</span>
+        </summary>
+        <AuditAnalyticsStrip
+          totalLogs={data.securityLogs.length}
+          anchoredLogs={data.securityLogs.filter(l => Boolean(l.anchoredTxId || l.auditBatchId)).length}
+          transactions={data.transactions}
+          selectedAction={tab==='tx' ? query : ''}
+          onAction={action=>{
+            setTab('tx'); setQuery(action); setTxPage(1); setStageFilter('ALL');
+          }}
+        />
+      </details>
 
       {/* Main Forensics Book */}
-      <div className="card-surface p-5">
+      <div className="card-surface audit-book p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#dce4ee] pb-3">
-          <div className="flex flex-wrap gap-2">
-            {[
-              { id: 'tx', label: `交易存证台账 (${data?.transactions.length ?? 0})` },
-              { id: 'logs', label: `Ed25519 安全事件日志 (${data?.securityLogs.length ?? 0})` },
-              { id: 'batches', label: `批次摘要锚定 (${data?.auditBatches.length ?? 0})` },
-            ].map(t => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTab(t.id as typeof tab)}
-                className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-                  tab === t.id ? 'bg-[#10243A] text-white' : 'bg-[#EDF2F7] text-[#64748B] hover:text-[#172B3A]'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
+          <h2 className="work-ledger-count">
+            {tab === 'tx' ? '交易台账' : tab === 'logs' ? '安全日志' : '锚定批次'}
+            <span>共 {tab === 'tx' ? filteredTx.length : tab === 'logs' ? filteredLogs.length : batches.length} 条</span>
+          </h2>
+          <div className="audit-filters">
             {tab === 'tx' && (
-              <div className="flex items-center gap-1 rounded-lg bg-[#EDF2F7] p-1 text-[11px]">
+              <div className="approval-filters" role="group" aria-label="按交易状态筛选">
                 {[
                   { id: 'ALL', label: '全部状态' },
-                  { id: 'VERIFIED', label: '仅 VALID' },
+                  { id: 'VERIFIED', label: '已核验' },
                   { id: 'REJECTED', label: '仅拒绝' },
                 ].map(f => (
                   <button
                     key={f.id}
                     type="button"
+                    aria-pressed={stageFilter===f.id}
                     onClick={() => {
                       setStageFilter(f.id as typeof stageFilter);
                       setTxPage(1);
                     }}
-                    className={`rounded-md px-2.5 py-1 font-medium ${
-                      stageFilter === f.id ? 'bg-white text-[#10243A] shadow-xs' : 'text-[#64748B]'
-                    }`}
                   >
                     {f.label}
                   </button>
@@ -255,7 +228,7 @@ function AuditView({ batch }: { batch: string }) {
               </div>
             )}
             <div className="relative">
-              <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[#94A3B8]" />
+              <Search className="pointer-events-none absolute top-1/2 -translate-y-1/2 left-2.5 h-3.5 w-3.5 text-[#94A3B8]" />
               <input
                 value={query}
                 onChange={e => {
@@ -263,7 +236,8 @@ function AuditView({ batch }: { batch: string }) {
                   setTxPage(1);
                   setLogPage(1);
                 }}
-                placeholder="筛选 requestId / txId / 动作..."
+                type="search" aria-label="搜索审计记录"
+                placeholder={tab==='batches'?'批次、区块或摘要':tab==='logs'?'请求编号、证据或动作':'请求编号、交易或动作'}
                 className="w-56 rounded-lg border border-[#dce4ee] bg-[#F4F7FA] py-1.5 pr-3 pl-8 text-xs text-[#172B3A] outline-none focus:border-[#2563EB] focus:bg-white"
               />
             </div>
@@ -274,64 +248,66 @@ function AuditView({ batch }: { batch: string }) {
         {tab === 'tx' && (
           <div className="space-y-5">
             {pagedTx.length === 0 ? (
-              <EmptyState title="暂无匹配的交易台账记录" subtitle="可尝试切换筛选条件或执行业务操作与攻防演练" />
+              <EmptyState title="暂无匹配的交易台账记录" subtitle={query || stageFilter !== 'ALL' ? '请清空搜索内容或调整交易状态。' : '当前范围内还没有交易。'} />
             ) : (
               <>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
+                <div className="work-ledger audit-transactions overflow-x-auto">
+                  <table className="audit-table w-full text-left text-sm">
                     <thead>
                       <tr className="border-b border-[#dce4ee] bg-[#F4F7FA] text-[11px] text-[#64748B]">
-                        <th className="px-3 py-2.5 font-semibold">业务动作 / 操作</th>
-                        <th className="px-3 py-2.5 font-semibold">requestId</th>
-                        <th className="px-3 py-2.5 font-semibold">目标资产 / 资源</th>
-                        <th className="px-3 py-2.5 font-semibold">Fabric 阶段</th>
+                        <th className="px-3 py-2.5 font-semibold">业务动作</th>
+                        <th className="px-3 py-2.5 font-semibold">请求编号</th>
+                        <th className="px-3 py-2.5 font-semibold">关联资源</th>
+                        <th className="px-3 py-2.5 font-semibold">交易阶段</th>
                         <th className="px-3 py-2.5 font-semibold">区块高度</th>
-                        <th className="px-3 py-2.5 font-semibold">Fabric txId / 错误码</th>
+                        <th className="px-3 py-2.5 font-semibold">交易编号 / 错误码</th>
                         <th className="px-3 py-2.5 font-semibold">时间</th>
-                        <th className="px-3 py-2.5 text-right font-semibold">取证操作</th>
+                        <th className="px-3 py-2.5 text-right font-semibold">操作</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#edf2f7]">
+                    <tbody ref={txRows} className="divide-y divide-[#edf2f7]">
                       {pagedTx.map(t => {
                         const isSelected = selectedTx?.requestId === t.requestId;
                         return (
                           <tr
-                            key={t.requestId}
-                            onClick={() => setSelectedReqId(t.requestId)}
+                            key={t.requestId} data-row-key={t.requestId}
+                            onClick={e => {
+                              if ((e.target as Element).closest('button, a') || window.getSelection()?.toString()) return;
+                              e.currentTarget.querySelector<HTMLButtonElement>('[data-investigate]')?.focus({preventScroll:true});
+                              setSelectedReqId(t.requestId);
+                            }}
                             className={`cursor-pointer transition ${
                               isSelected ? 'bg-[#2563EB]/6' : 'hover:bg-[#F4F7FA]'
                             }`}
                           >
-                            <td className="px-3 py-2.5">
+                            <td className="audit-name px-3 py-2.5">
                               <div className="font-semibold text-[#172B3A]">{formatActionLabel(t.action)}</div>
                               <div className="mono text-[10px] text-[#64748B]">{t.action}</div>
                             </td>
-                            <td className="px-3 py-2.5">
+                            <td data-field="请求" className="audit-request px-3 py-2.5">
                               <HashChip value={t.requestId} head={10} tail={4} />
                             </td>
-                            <td className="mono px-3 py-2.5 text-[#172B3A]">{t.resourceId ?? '—'}</td>
-                            <td className="px-3 py-2.5">
+                            <td className="audit-resource mono px-3 py-2.5 text-[#172B3A]">{t.resourceId ?? '—'}</td>
+                            <td className="audit-stage px-3 py-2.5">
                               <StagePill stage={t.stage} />
                             </td>
-                            <td className="mono px-3 py-2.5 font-semibold text-[#172B3A]">
+                            <td data-field="区块" className="audit-height mono px-3 py-2.5 font-semibold text-[#172B3A]">
                               {t.blockNumber ? `#${t.blockNumber}` : '—'}
                             </td>
-                            <td className="px-3 py-2.5">
+                            <td className="audit-proof-id px-3 py-2.5">
                               {t.txId ? (
                                 <HashChip value={t.txId} head={10} tail={6} />
                               ) : (
                                 <span className="mono font-semibold text-[#DC5353]">{t.errorCode ?? '未上链'}</span>
                               )}
                             </td>
-                            <td className="px-3 py-2.5 text-[11px] text-[#64748B]">{formatDateTime(t.updatedAt)}</td>
-                            <td className="px-3 py-2.5 text-right">
+                            <td className="audit-time px-3 py-2.5 text-[11px] text-[#64748B]">{formatDateTime(t.updatedAt)}</td>
+                            <td className="audit-action-cell px-3 py-2.5 text-right">
                               <button
                                 type="button"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  setSelectedReqId(t.requestId);
-                                }}
-                                className="rounded-md border border-[#dce4ee] bg-white px-2.5 py-1 text-[11px] font-medium text-[#2563EB] hover:border-[#2563EB]"
+                                data-investigate aria-haspopup="dialog"
+                                onClick={() => setSelectedReqId(t.requestId)}
+                                className="work-secondary"
                               >
                                 取证核对
                               </button>
@@ -347,11 +323,12 @@ function AuditView({ batch }: { batch: string }) {
 
                 {/* Coupled Forensic Evidence Detail Card (inspired by Mockup 3) */}
                 {selectedTx && (
-                  <div className="rounded-xl border border-[#1c3554] bg-[#10243A] p-5 text-white">
+                  <SlideDrawer open onClose={()=>setSelectedReqId(null)} title="交易取证详情" subtitle={formatActionLabel(selectedTx.action)+' · '+formatDateTime(selectedTx.updatedAt)}>
+                  <div role="region" aria-label="交易取证详情" className="audit-proof rounded-xl bg-[#10243A] p-4 text-white">
                     <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border-b border-[#1e3a5c] pb-3">
                       <div className="flex items-center gap-2">
                         <FileSearch className="h-4 w-4 text-[#0F9D8A]" />
-                        <span className="text-sm font-bold">关联取证档案卡 · 交易与安全日志联合证据</span>
+                        <span className="text-sm font-bold">交易与关联证据</span>
                       </div>
                       <div className="flex items-center gap-2">
                         <StagePill stage={selectedTx.stage} />
@@ -363,7 +340,7 @@ function AuditView({ batch }: { batch: string }) {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 gap-4 md:grid-cols-3 text-xs">
+                    <div className="grid min-w-0 gap-3 text-sm">
                       <div className="navy-subcard p-3.5 space-y-2">
                         <div className="text-[11px] font-semibold text-sky-300">1. 交易执行主记录</div>
                         <div className="flex justify-between gap-2">
@@ -388,7 +365,7 @@ function AuditView({ batch }: { batch: string }) {
                         {selectedTx.errorCode && (
                           <div className="rounded bg-[#DC5353]/20 px-2 py-1 text-[11px] text-rose-200">
                             拦截错误码：{selectedTx.errorCode}
-                            {ERROR_DESCRIPTIONS[selectedTx.errorCode] ? `（${ERROR_DESCRIPTIONS[selectedTx.errorCode]}）` : ''}
+                            {eventReasons[selectedTx.errorCode] ? `（${eventReasons[selectedTx.errorCode]}）` : ''}
                           </div>
                         )}
                       </div>
@@ -420,7 +397,7 @@ function AuditView({ batch }: { batch: string }) {
                           </>
                         ) : (
                           <div className="text-slate-400">
-                            该交易为早期基线或查询记录，暂无同 `requestId` 独立扩展安全日志条目。
+                            {selectedTx.action==='AnchorAudit' && linkedBatch ? '此交易锚定一批日志，所覆盖的日志编号见下方批次。' : '可见日志中没有匹配此请求编号的记录。'}
                           </div>
                         )}
                       </div>
@@ -455,18 +432,19 @@ function AuditView({ batch }: { batch: string }) {
                           </>
                         ) : (
                           <div className="space-y-2 text-slate-400">
-                            <p>待审计归档 Worker 聚合后统一写入 Fabric 账本 AuditBatch 锚定记录。</p>
-                            <Link
+                            <p>可见记录中暂无对应的锚定凭证。</p>
+                            {actor && canAccessRoute(actor, '/identity') && <Link
                               href="/identity"
                               className="inline-block text-[11px] text-sky-300 underline hover:text-sky-200"
                             >
                               前往数字身份查验电池链上全历史 →
-                            </Link>
+                            </Link>}
                           </div>
                         )}
                       </div>
                     </div>
                   </div>
+                  </SlideDrawer>
                 )}
               </>
             )}
@@ -477,11 +455,11 @@ function AuditView({ batch }: { batch: string }) {
         {tab === 'logs' && (
           <div>
             {pagedLogs.length === 0 ? (
-              <EmptyState title="暂无安全事件日志" />
+              <EmptyState title={q ? "没有匹配的安全日志" : "暂无安全事件日志"} />
             ) : (
               <>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
+                <div className="work-ledger audit-logs overflow-x-auto">
+                  <table className="audit-table w-full text-left text-sm">
                     <thead>
                       <tr className="border-b border-[#dce4ee] bg-[#F4F7FA] text-[11px] text-[#64748B]">
                         <th className="px-3 py-2.5 font-semibold">日志 ID</th>
@@ -493,12 +471,12 @@ function AuditView({ batch }: { batch: string }) {
                         <th className="px-3 py-2.5 font-semibold">时间</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#edf2f7]">
+                    <tbody ref={logRows} className="divide-y divide-[#edf2f7]">
                       {pagedLogs.map(l => (
-                        <tr key={l.id} className="hover:bg-[#F4F7FA]">
-                          <td className="mono px-3 py-2.5 font-semibold text-[#172B3A]">{l.id}</td>
-                          <td className="px-3 py-2.5">
-                            <div className="font-semibold text-[#172B3A]">{l.action}</div>
+                        <tr key={l.id} data-row-key={l.id} className="hover:bg-[#F4F7FA]">
+                          <td data-field="日志" className="mono px-3 py-2.5 font-semibold text-[#172B3A]">{l.id}</td>
+                          <td className="record-wide px-3 py-2.5">
+                            <div className="font-semibold text-[#172B3A]" title={l.action}>{formatActionLabel(l.action)}</div>
                             <span
                               className={`mono text-[11px] font-semibold ${
                                 l.outcome.includes('REJECT') || l.outcome.includes('BLOCK') || l.outcome.includes('FAIL')
@@ -509,14 +487,14 @@ function AuditView({ batch }: { batch: string }) {
                               {l.outcome}
                             </span>
                           </td>
-                          <td className="px-3 py-2.5">
+                          <td data-field="操作者" className="px-3 py-2.5">
                             <HashChip value={l.actorHash} />
                           </td>
-                          <td className="px-3 py-2.5">
+                          <td data-field="证据" className="px-3 py-2.5">
                             <HashChip value={l.evidenceHash} />
                           </td>
-                          <td className="mono px-3 py-2.5 text-[#172B3A]">v{l.signatureVersion}</td>
-                          <td className="px-3 py-2.5">
+                          <td data-field="Ed25519" className="mono px-3 py-2.5 text-[#172B3A]">v{l.signatureVersion}</td>
+                          <td data-field="锚定" className="px-3 py-2.5">
                             {l.anchoredTxId ? (
                               <HashChip value={l.anchoredTxId} label="tx" />
                             ) : (
@@ -525,7 +503,7 @@ function AuditView({ batch }: { batch: string }) {
                               </span>
                             )}
                           </td>
-                          <td className="px-3 py-2.5 text-[11px] text-[#64748B]">{formatDateTime(l.createdAt)}</td>
+                          <td className="record-end px-3 py-2.5 text-[11px] text-[#64748B]">{formatDateTime(l.createdAt)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -539,15 +517,15 @@ function AuditView({ batch }: { batch: string }) {
 
         {/* Tab 3: Audit Batches & On-Chain Ledger Audits */}
         {tab === 'batches' && (
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+          <div className={data?.auditorRoleActive ? "grid grid-cols-1 gap-5 lg:grid-cols-2" : "grid gap-5"}>
             <div className="subtle-surface p-4">
               <SectionHeader title="审计锚定批次" subtitle="批次摘要、链上签名组织与交易回执" />
-              {!data?.auditBatches.length ? (
-                <EmptyState title="暂无已生成的批次记录" />
+              {!batches.length ? (
+                <EmptyState title={q ? "没有匹配的批次" : "暂无已生成的批次记录"} />
               ) : (
-                <div className="space-y-2.5">
-                  {data.auditBatches.map(b => (
-                    <div key={b.id} className="rounded-lg border border-[#dce4ee] bg-white p-3 text-xs">
+                <div ref={batchRows} className="audit-batches">
+                  {batches.map(b => (
+                    <div key={b.id} data-row-key={b.id} className="rounded-lg border border-[#dce4ee] bg-white p-3 text-xs">
                       <div className="flex items-center justify-between font-semibold">
                         <a className="mono text-[#172B3A] underline" href={'/audit?batch=' + encodeURIComponent(b.id)}>{b.id}</a>
                         <span className="mono text-[#159B76]">{b.count} 条事件</span>
@@ -570,31 +548,12 @@ function AuditView({ batch }: { batch: string }) {
               )}
             </div>
 
-            <div className="subtle-surface p-4">
+            {data?.auditorRoleActive && <div className="subtle-surface p-4">
               <SectionHeader
                 title="Fabric 链上审计账本（仅 auditor 角色可直查）"
                 subtitle="链码 Query('audit') 实时返回的通道防篡改摘要记录"
               />
-              {!data?.auditorRoleActive ? (
-                <div className="rounded-xl border border-[#D99A2B]/35 bg-[#D99A2B]/10 p-5 text-xs text-[#8f5e0c]">
-                  <div className="flex items-center gap-2 font-bold">
-                    <Lock className="h-4 w-4" />
-                    当前证书角色无权直接读取链上 AuditBatch 账本
-                  </div>
-                  <p className="mt-1.5 leading-relaxed">
-                    当前使用身份 <strong className="mono">{actor?.name}</strong>（{actor?.roleLabel}）。Hyperledger Fabric 链码强制限定仅 `auditor` 角色证书可读取链上批次审计证据。
-                  </p>
-                  {!roleScoped && (
-                    <button
-                      type="button"
-                      onClick={() => void switchActor('lab-auditor')}
-                      className="mt-3 cursor-pointer rounded-lg bg-[#10243A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#17324f]"
-                    >
-                      演示模式：切换为 lab-auditor（审计员证书）
-                    </button>
-                  )}
-                </div>
-              ) : !ledgerAudits.length ? (
+              {!ledgerAudits.length ? (
                 <EmptyState title="暂无对应的链上审计记录" />
               ) : (
                 <div className="space-y-2.5">
@@ -615,7 +574,7 @@ function AuditView({ batch }: { batch: string }) {
                   ))}
                 </div>
               )}
-            </div>
+            </div>}
           </div>
         )}
       </div>

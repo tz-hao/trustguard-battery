@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useState, useRef } from 'react';
 import { MapPin, ShieldAlert } from 'lucide-react';
+import { PagedRecords } from './Visuals';
 import { formatDateTime } from '@/lib/types';
 import { scanRequestId } from '@/lib/scan-request-id';
 
@@ -11,7 +12,9 @@ interface Observation {
   previousAt: string | null;
 }
 
-export function ScanObservations({ code }: { code: string }) {
+export function ScanObservations({ code, canRecord, active = true, onDenied }: {
+  code: string; canRecord: boolean; active?: boolean; onDenied: (scope: 'read' | 'record') => void;
+}) {
   const [rows, setRows] = useState<Observation[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -19,10 +22,13 @@ export function ScanObservations({ code }: { code: string }) {
   const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
+    if (!active) return;
     const controller = new AbortController();
     fetch(`/api/bff/scans?code=${encodeURIComponent(code)}`, { signal: controller.signal, cache: 'no-store' })
       .then(async res => {
-        if (!res.ok) throw new Error(res.status === 403 ? '当前角色无权读取站点记录' : '站点记录暂不可用');
+        if (controller.signal.aborted) return;
+        if (res.status === 403) return onDenied('read');
+        if (!res.ok) throw new Error('站点记录暂不可用');
         const list = await res.json();
         if (!controller.signal.aborted) setRows(list);
       })
@@ -30,7 +36,7 @@ export function ScanObservations({ code }: { code: string }) {
         if (!controller.signal.aborted) setMessage(e.message);
       });
     return () => controller.abort();
-  }, [code, refresh]);
+  }, [code, refresh, active, onDenied]);
 
   async function record() {
     setBusy(true);
@@ -41,7 +47,12 @@ export function ScanObservations({ code }: { code: string }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, requestId: pending.current }),
       });
-      if (!res.ok) throw new Error(res.status === 403 ? '当前角色无权登记' : '记录未确认，可重试');
+      if (res.status === 403) {
+        onDenied('record');
+        setMessage('本站登记权限已变更。');
+        return;
+      }
+      if (!res.ok) throw new Error('记录未确认，可重试');
       const row: Observation = await res.json();
       setMessage(row.previousSite ? `异地冲突预警：${row.previousSite} → ${row.site}` : '本站扫码记录已保存');
       pending.current = '';
@@ -54,7 +65,7 @@ export function ScanObservations({ code }: { code: string }) {
   }
 
   return (
-    <section className="card-surface space-y-3 p-5 text-xs">
+    <section className="subtle-surface space-y-3 p-4 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="flex items-center gap-2 text-[15px] font-bold text-ink">
@@ -62,17 +73,17 @@ export function ScanObservations({ code }: { code: string }) {
             <span>标签扫码记录</span>
           </h2>
           <p className="mt-0.5 text-ink-secondary">
-            确认在本站见到此标签后登记。演示站点来自当前组织证书，10 分钟内跨站出现同码会提示复核。
+            {canRecord && '确认在本站见到此标签后登记。'}10 分钟内跨站出现同码会提示复核。
           </p>
         </div>
-        <button
+        {canRecord && <button
           type="button"
           disabled={busy}
-          className="cursor-pointer rounded-lg bg-navy-900 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-navy-800 disabled:opacity-50"
+          className="work-primary"
           onClick={record}
         >
           登记本站扫码
-        </button>
+        </button>}
       </div>
 
       {message && (
@@ -91,9 +102,9 @@ export function ScanObservations({ code }: { code: string }) {
 
       {rows.length > 0 && (
         <div className="space-y-1.5">
-          {rows.map((r, i) => (
+          <PagedRecords items={rows} label="扫码记录分页">{(page, start) => page.map((r, i) => (
             <p
-              key={i}
+              key={start + i}
               className={`subtle-surface flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs ${
                 r.previousSite ? 'border-danger/30 bg-danger/5 text-danger' : 'text-ink'
               }`}
@@ -103,7 +114,7 @@ export function ScanObservations({ code }: { code: string }) {
                 {r.previousSite ? `异地冲突（${r.previousSite}，${formatDateTime(r.previousAt)}）` : '已登记'}
               </span>
             </p>
-          ))}
+          ))}</PagedRecords>
         </div>
       )}
     </section>

@@ -1,7 +1,8 @@
 import { createPrivateKey, randomUUID, sign } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { callBackendApi, getDemoSourceSigningKeyPem } from '@/lib/server/api-client';
-import { getSessionActor, jsonRelay, verifyCsrf } from '@/lib/server/session';
+import { MAX_CYCLES, validHealthCount } from '@/lib/health-input';
+import { getDemoSourceSigningKeyPem } from '@/lib/server/api-client';
+import { callSessionApi, getSessionActor, jsonRelay, verifyCsrf } from '@/lib/server/session';
 
 export async function POST(request: Request) {
   const csrf = verifyCsrf(request);
@@ -10,6 +11,7 @@ export async function POST(request: Request) {
   const { name } = await getSessionActor();
   const body = (await request.json().catch(() => ({}))) as {
     requestId?: string;
+    expectedActor?: string;
     id?: string;
     assetId?: string;
     measuredAt?: string;
@@ -17,8 +19,13 @@ export async function POST(request: Request) {
     cycleCount?: number;
   };
 
-  if (!body.assetId?.trim() || typeof body.sohBasisPoints !== 'number' || typeof body.cycleCount !== 'number') {
-    return NextResponse.json({ code: 'INVALID_INPUT', message: '请填写资产 ID、SOH 与循环次数' }, { status: 400 });
+  if (body?.expectedActor !== undefined && body.expectedActor !== name) {
+    return NextResponse.json({ code: 'SESSION_SCOPE_CHANGED' }, { status: 403 });
+  }
+  if (typeof body?.assetId !== 'string' || !body.assetId.trim() ||
+      !validHealthCount(body.sohBasisPoints, 10000) || !validHealthCount(body.cycleCount, MAX_CYCLES) ||
+      [body.id, body.measuredAt, body.requestId].some(value => value !== undefined && typeof value !== 'string')) {
+    return NextResponse.json({ code: 'INVALID_INPUT', message: '请核对资产 ID、SOH 基点和循环次数的整数范围' }, { status: 400 });
   }
 
   const snapId = body.id?.trim() || `ui-health-${randomUUID().slice(0, 8)}`;
@@ -28,14 +35,14 @@ export async function POST(request: Request) {
     id: snapId,
     assetId: body.assetId.trim(),
     measuredAt,
-    sohBasisPoints: Math.round(body.sohBasisPoints),
-    cycleCount: Math.round(body.cycleCount),
+    sohBasisPoints: body.sohBasisPoints,
+    cycleCount: body.cycleCount,
     simulation: true,
   };
   const key = createPrivateKey(getDemoSourceSigningKeyPem());
   const signature = sign(null, Buffer.from(JSON.stringify(unsigned), 'utf8'), key).toString('base64');
 
-  const res = await callBackendApi(name, 'POST', '/imports/health', {
+  const res = await callSessionApi(name, 'POST', '/imports/health', {
     requestId: body.requestId ?? `ui-hp-${randomUUID().slice(0, 8)}`,
     ...unsigned,
     signature,

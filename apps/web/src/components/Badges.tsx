@@ -22,7 +22,11 @@ import {
 import { useToast } from '@/components/ToastProvider';
 import { ERROR_DESCRIPTIONS, ORG_LABELS, QUALITY_LABELS, formatStageLabel } from '@/lib/types';
 
-export function QualityBadge({ quality }: { quality: string }) {
+export function QualityBadge({ quality, pending = false }: { quality: string; pending?: boolean }) {
+  if (pending) return <span className="inline-flex items-center gap-1 rounded-full border border-warning/35 bg-warning/10 px-2.5 py-0.5 text-xs font-semibold text-[#87580a]">
+    <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+    {quality === 'QC_PASSED' ? '上次合格 · 待复检' : quality === 'QC_REJECTED' ? '上次不合格 · 待复检' : '待复检'}
+  </span>;
   const info = QUALITY_LABELS[quality] ?? { label: quality, tone: 'slate' as const };
   const styles = {
     emerald: 'bg-success/10 text-success border-success/30',
@@ -32,7 +36,7 @@ export function QualityBadge({ quality }: { quality: string }) {
   }[info.tone];
   return (
     <span
-      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${styles}`}
+      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ${styles}`}
     >
       {quality === 'QC_PASSED' && <CheckCircle2 className="h-3 w-3" />}
       {quality === 'QC_REJECTED' && <XCircle className="h-3 w-3" />}
@@ -41,6 +45,11 @@ export function QualityBadge({ quality }: { quality: string }) {
     </span>
   );
 }
+
+const lifecycleNames: Record<string,string> = {
+  REGISTERED: '已建档', ASSEMBLED: '已装配', RELEASED: '已放行', INSTALLED: '已装车',
+  IN_USE: '使用中', RETIRED: '已退役', RECEIVED_FOR_RECYCLING: '已回收入库', PROCESSED: '已处理',
+};
 
 export function LifecycleBadge({ state, label }: { state: string; label?: string }) {
   const color =
@@ -65,10 +74,10 @@ export function LifecycleBadge({ state, label }: { state: string; label?: string
             : Package;
   return (
     <span
-      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${color}`}
+      title={state} className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ${color}`}
     >
       <Icon className="h-3 w-3 opacity-80" />
-      {label ?? state}
+      {label ?? lifecycleNames[state] ?? state}
     </span>
   );
 }
@@ -129,13 +138,13 @@ export function StagePill({ stage }: { stage: string }) {
           ? 'border-brand/30 bg-brand/10 text-brand'
           : 'border-warning/35 bg-warning/12 text-[#a86e0c]';
   return (
-    <span className={`mono inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${cls}`}>
+    <span title={stage} className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ${cls}`}>
       {stage === 'ledger-verified' || stage === 'VALID' ? (
         <CheckCircle2 className="h-3 w-3" />
-      ) : (
+      ) : stage === 'rejected' || stage === 'invalid' ? (
         <XCircle className="h-3 w-3" />
-      )}
-      {stage}
+      ) : <Clock className="h-3 w-3" />}
+      {stage === 'VALID' ? '交易有效' : formatStageLabel(stage)}
     </span>
   );
 }
@@ -158,9 +167,14 @@ export function HashChip({
   if (!value) return <span className="mono text-[11px] text-ink-muted">—</span>;
   const shortened = value.length <= head + tail + 3 ? value : `${value.slice(0, head)}...${value.slice(-tail)}`;
 
-  function copy() {
-    if (!value || typeof navigator === 'undefined') return;
-    void navigator.clipboard.writeText(value);
+  async function copy() {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+    } catch {
+      notify({tone: 'warning', title: '浏览器未允许复制'});
+      return;
+    }
     setCopied(true);
     notify({ tone: 'info', title: `${label ?? '哈希值'}已复制到剪贴板`, description: shortened });
     setTimeout(() => setCopied(false), 1400);
@@ -170,6 +184,7 @@ export function HashChip({
     <button
       type="button"
       onClick={copy}
+      aria-label={`复制完整${label ?? '哈希值'}`}
       title={`点击复制完整值：${value}`}
       className={`mono inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] transition ${
         dark
@@ -195,15 +210,10 @@ export function PageBanner({
   right?: React.ReactNode;
 }) {
   return (
-    <div className="page-header-strip px-5 py-4.5 sm:px-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
-          <h1 className="text-lg font-bold tracking-tight text-white sm:text-[22px]">{title}</h1>
-          {subtitle && <p className="max-w-3xl text-xs leading-relaxed text-slate-300">{subtitle}</p>}
-        </div>
-        {right && <div className="flex flex-wrap items-center gap-2">{right}</div>}
-      </div>
-    </div>
+    <header className="work-page-heading">
+      <div><h1>{title}</h1>{subtitle && <p>{subtitle}</p>}</div>
+      {right && <div className="work-heading-actions">{right}</div>}
+    </header>
   );
 }
 
@@ -221,14 +231,14 @@ export function SectionHeader({
   dark?: boolean;
 }) {
   return (
-    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+    <div className="work-section-heading mb-4 flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 className={`flex items-center gap-2 text-[15px] font-bold tracking-tight ${dark ? 'text-white' : 'text-ink'}`}>
+        <h2 className={`flex items-center gap-2 text-base font-semibold leading-snug tracking-tight ${dark ? 'text-white' : 'text-ink'}`}>
           {icon}
           <span>{title}</span>
         </h2>
         {subtitle && (
-          <p className={`mt-0.5 text-xs leading-relaxed ${dark ? 'text-slate-400' : 'text-ink-secondary'}`}>{subtitle}</p>
+          <p className={`mt-1 text-sm leading-relaxed ${dark ? 'text-slate-400' : 'text-ink-secondary'}`}>{subtitle}</p>
         )}
       </div>
       {action}
@@ -260,11 +270,20 @@ export interface CommandResultState {
   blockNumber?: string | null;
   errorCode?: string | null;
   detail?: unknown;
+  needsReview?: boolean;
+  reportStored?: boolean;
   nextHref?: string;
   nextLabel?: string;
 }
 
-export function TxResultBanner({ result, onClose }: { result: CommandResultState | null; onClose?: () => void }) {
+export function TxResultBanner({ result, onClose, onCheck, checking, hint, closeLabel }: {
+  result: CommandResultState | null;
+  onClose?: () => void;
+  onCheck?: () => void;
+  checking?: boolean;
+  hint?: string;
+  closeLabel?: string;
+}) {
   if (!result) return null;
   const desc = result.errorCode ? ERROR_DESCRIPTIONS[result.errorCode] : undefined;
   return (
@@ -273,18 +292,23 @@ export function TxResultBanner({ result, onClose }: { result: CommandResultState
       className={`animate-page-in rounded-xl border p-4 text-sm shadow-2xs ${
         result.ok
           ? 'border-success/35 bg-success/10 text-[#0c5e47]'
+          : result.needsReview ? 'border-warning/35 bg-warning/10 text-[#805009]'
           : 'border-danger/35 bg-danger/10 text-[#8f2323]'
       }`}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-start gap-2.5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 basis-48 items-start gap-2.5 [overflow-wrap:anywhere]">
           {result.ok ? (
             <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-success" />
           ) : (
-            <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
+            <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0" />
           )}
           <div className="space-y-1.5">
             <div className="font-semibold">{result.title}</div>
+            {result.reportStored && !result.ok && <div className="text-xs leading-relaxed">
+              加密报告已保存。{result.needsReview ? '尚未确认签发结果，请核对原单，避免重复上传。' : '本次质检结论未生效，请核对报告版本。'}
+            </div>}
+            {hint && <div className="text-xs leading-relaxed">{hint}</div>}
             {desc && <div className="text-xs leading-relaxed opacity-90">{desc}</div>}
             <div className="mono flex flex-wrap gap-x-4 gap-y-1 text-xs opacity-85">
               {result.stage && <span>状态: {formatStageLabel(result.stage)}</span>}
@@ -306,13 +330,17 @@ export function TxResultBanner({ result, onClose }: { result: CommandResultState
             )}
           </div>
         </div>
+        {onCheck && (
+          <button type="button" className="work-secondary shrink-0 text-xs" disabled={checking}
+            onClick={onCheck}>{checking ? '正在核对…' : '按单号核对回执'}</button>
+        )}
         {onClose && (
           <button
             type="button"
             onClick={onClose}
             className="shrink-0 cursor-pointer text-xs font-semibold underline opacity-80 hover:opacity-100"
           >
-            收起
+            {closeLabel ?? (result.needsReview ? '我已核对结果' : '收起')}
           </button>
         )}
       </div>
@@ -323,7 +351,7 @@ export function TxResultBanner({ result, onClose }: { result: CommandResultState
 export function EmptyState({ title, subtitle, dark = false }: { title: string; subtitle?: string; dark?: boolean }) {
   return (
     <div
-      className={`flex flex-col items-center justify-center rounded-2xl border border-dashed py-10 text-center ${
+      className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-6 text-center ${
         dark
           ? 'border-[#1e3a5c] bg-navy-950/60 text-slate-300'
           : 'border-line bg-subtle/50 text-ink'
@@ -376,13 +404,15 @@ export function OverviewLoadNotice({
       className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/40 bg-warning/10 p-4 text-sm text-ink"
     >
       <div>
-        <strong>{error === 429 ? '请求过于频繁（HTTP 429），请稍后重试。' : '记录加载失败，请重试。'}</strong>
+        <strong>{error === 401 ? '登录已失效，请重新登录。'
+          : error === 403 ? '访问范围已变化，请重新核对当前岗位。'
+          : error === 429 ? '请求过于频繁（HTTP 429），请稍后重试。' : '记录加载失败，请重试。'}</strong>
         {hasData && <p className="mt-1 text-xs text-ink-secondary">当前显示上次成功加载的记录。</p>}
       </div>
       <button
         type="button"
         onClick={onRetry}
-        className="cursor-pointer rounded-lg bg-navy-900 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-navy-800"
+        className="work-primary"
       >
         重试加载
       </button>

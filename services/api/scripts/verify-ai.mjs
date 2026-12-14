@@ -1,30 +1,73 @@
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
-import {ApiClient} from './api-client.mjs';
+import { request } from '@playwright/test';
+import { ApiClient } from './api-client.mjs';
 
-// Default is configuration-only. --live deliberately opts into a billed external
-// DeepSeek call and a stored advisory record, never a Fabric transaction.
-const args=process.argv.slice(2),live=args.includes('--live'),assetIndex=args.indexOf('--asset');
-const assetId=assetIndex>=0?args[assetIndex+1]:undefined;
-const whoIndex=args.indexOf('--identity'),who=whoIndex>=0?args[whoIndex+1]:'pack-operator';
-if(live&&(!assetId||!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(assetId)))throw new Error('Use --live --asset <authorized simulated asset ID>');
-const api=new ApiClient();
-try{
-  const status=await api.call(who,'GET','/ai/status');assert.equal(status.status,200);assert.equal(status.body.provider,'deepseek');
-  console.log(JSON.stringify({mode:live?'live':'configuration-only',enabled:status.body.enabled,configured:status.body.configured,reason:status.body.reason,connectivityVerified:false}));
-  if(live){
-    assert.equal(status.body.available,true,'AI is not configured and enabled');
-    const requestId='ai-live-'+randomUUID();
-    const body={requestId,assetId,task:'risk_explanation'};
-    const generated=await api.call(who,'POST','/ai/analyses',body);
-    assert.equal(generated.status,201);assert.equal(generated.body.completed,true);assert.equal(generated.body.advisoryOnly,true);
-    const ids=new Set(generated.body.result.references.map(r=>r.evidenceId));
-    for(const claim of [generated.body.result.analysis.summary,...generated.body.result.analysis.findings,...generated.body.result.analysis.reviewSuggestions])assert(claim.evidenceIds.every(id=>ids.has(id)));
-    const replay=await api.call(who,'POST','/ai/analyses',body);assert.deepEqual(replay.body,generated.body);
-    const fetched=await api.call(who,'GET','/ai/analyses/'+requestId);assert.deepEqual(fetched.body,generated.body);
-    console.log(JSON.stringify({result:'PASS',mode:'live',requestId,provider:'deepseek',model:generated.body.result.model,citationsVerified:true,semanticAccuracyVerified:false,ledgerTransactionsSent:0}));
+const args=process.argv.slice(2);
+async function checkConfiguration(){
+  const api=new ApiClient();
+  try {
+    const {status,body}=await api.call('lab-inspector','GET','/ai/status');
+    assert.equal(status,200);
+    console.log(JSON.stringify({enabled:body.enabled,configured:body.configured,model:body.model,connectivityVerified:false}));
+  } finally {api.close();}
+}
+
+async function compareLive(){
+  const ids=args.flatMap((arg,i)=>arg==='--batch'?[args[i+1]]:[]);
+  assert.ok(ids.length===2 && new Set(ids).size===2 && ids.every(id=>/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$/.test(id)), 'Provide two distinct --batch values');
+  const url=new URL(process.env.TRUSTGUARD_WEB_URL??'http://127.0.0.1:3100');
+  assert.ok(['localhost','127.0.0.1'].includes(url.hostname));
+  const ctx=await request.newContext({baseURL:url.origin});
+  try{
+    assert.ok((await ctx.post('/api/bff/session',{data:{actorName:'lab-inspector'}})).ok());
+    const compare=[];
+    for(const batchId of ids){
+      const start=performance.now();
+      const opened=await ctx.post('/api/bff/investigations',{data:{action:'open',batchId,consent:true}});
+      assert.ok(opened.ok(),'Scoped batch unavailable');
+      const {id,baseline}=await opened.json();
+      const baselineMs=Math.round(performance.now()-start);
+      let expectedSteps=0;
+      let completed=false;
+      for(let round=0;round<6;round++){
+        const response=await ctx.post('/api/bff/investigations',{data:{action:'advance',id,expectedSteps}});
+        const result=await response.json();
+        assert.ok(response.ok(),result.code??'STEP_FAILED');
+        assert.ok(['complete','ready'].includes(result.state),result.failure??result.state);
+        expectedSteps=result.steps.length;
+        if(result.state==='complete'){
+          assert.deepEqual([...result.report.references].sort(),result.steps.map(s=>s.id).sort(),'Evidence references do not cover the observed tool calls');
+          const expected=[...new Set(baseline.current.map(p=>p.packId))].sort();
+          const former=[...new Set(baseline.historical.filter(p=>p.historicalOnly).map(p=>p.packId))].sort();
+          const facts=tool=>result.steps.find(s=>s.tool===tool)?.facts??[];
+          assert.deepEqual(facts('inspect_quality').filter(f=>f.review).map(f=>f.assetId).sort(),[...baseline.needsReview].sort());
+          assert.deepEqual([...new Set(facts('trace_current').map(f=>f.packId))].sort(),expected);
+          assert.deepEqual([...new Set(facts('trace_history').filter(f=>f.historicalOnly).map(f=>f.packId))].sort(),former);
+          const custody=facts('check_custody');
+          assert.deepEqual(custody.map(f=>f.packId).sort(),[...new Set([...expected,...former])].sort());
+          assert.ok(custody.every(f=>f.holder && f.state && f.txId),'Missing custody evidence');
+          assert.deepEqual([...result.report.currentPacks].sort(),expected);
+          assert.deepEqual([...result.report.historicalOnly].sort(),former);
+          const usage=[...result.steps,result.report].map(s=>s.usage);
+          assert.ok(usage.every(u=>Number.isSafeInteger(u?.total_tokens) && u.total_tokens>0),'Missing provider usage');
+          compare.push({batchId,task:id,baselineMs,elapsedMs:Math.round(performance.now()-start),calls:expectedSteps+1,
+            tools:result.steps.map(s=>s.tool),usage,totalTokens:usage.reduce((total,u)=>total+u.total_tokens,0),model:result.report.model});
+          completed=true;break;
+        }
+      }
+      assert.ok(completed,'No completed report');
+    }
+    console.log(JSON.stringify(compare,null,2));
+    assert.notDeepEqual([...compare[0].tools].sort(),[...compare[1].tools].sort(),'Scenarios did not demonstrate different tool selections');
+  }finally{
+    await ctx.post('/api/bff/session',{data:{logout:true}}).catch(()=>{});
+    await ctx.dispose();
   }
+}
+try{
+  if(args.includes('--live'))await compareLive();
+  else await checkConfiguration();
 }catch(error){
-  // Do not print upstream responses, prompts, generated reports or key material.
-  console.error('AI verification failed; check service availability, authorized asset and private configuration.');process.exitCode=1;
-}finally{api.close();}
+  console.error(error instanceof Error ? error.message.slice(0,160) : 'AI verification failed');
+  process.exitCode=1;
+}
